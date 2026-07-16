@@ -1,0 +1,23 @@
+games_played: 842
+elapsed_s: 101.25
+workers: 12
+rare_draws: False
+draw_threshold: 0.2
+balance_gap_threshold: 0.05
+max_moves_draw: 128
+phase1_depth: 4
+candidates_meeting_targets: 0
+
+NO PAIR MET TARGETS. Best efforts:
+  3(4O)-4(3O) vs 3(4X)-4(3X): n=16 draw=0.0% gap=12.5% wins 9:7 draws=0
+  3(4O)-4(3O) vs 3(O4)-4(X3): n=16 draw=0.0% gap=12.5% wins 9:7 draws=0
+  3(4O)-4(O3) vs 3(O4)-4(3X): n=16 draw=0.0% gap=12.5% wins 9:7 draws=0
+  3(4O)-4(3O) vs 3(O4)-4(3X): n=16 draw=0.0% gap=25.0% wins 6:10 draws=0
+  3(4O)-4(3O) vs 3(X4)-4(X3): n=16 draw=0.0% gap=25.0% wins 6:10 draws=0
+  3(4O)-4(O3) vs 3(X4)-4(3X): n=16 draw=0.0% gap=25.0% wins 6:10 draws=0
+  3(4X)-4(3X) vs 3(O4)-4(O3): n=16 draw=0.0% gap=25.0% wins 10:6 draws=0
+  3(4X)-4(3X) vs 3(X4)-4(3O): n=16 draw=0.0% gap=25.0% wins 10:6 draws=0
+  3(4X)-4(X3) vs 3(O4)-4(3O): n=16 draw=0.0% gap=25.0% wins 10:6 draws=0
+  3(4O)-4(3O) vs 3(X4)-4(3X): n=16 draw=0.0% gap=37.5% wins 5:11 draws=0
+
+phase1_global_draws: 88/240 (36.7%)

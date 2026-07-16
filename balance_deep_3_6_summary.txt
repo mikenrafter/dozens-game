@@ -1,0 +1,37 @@
+games_played: 48
+elapsed_s: 1.71
+draw_threshold: 0.2
+balance_gap_threshold: 0.05
+max_moves_draw: 128
+depths: equal 3/3, 6/6; cross 3/6, 6/3
+pairs: 6
+candidates_meeting_targets: 1
+
+RANKED (draw_rate, balance_gap, wins_a:wins_b:draws):
+  3(4O)-4(3O) vs 3(4X)-4(3X): n=8 draw=0.0% gap=0.0% wins 4:4 draws=0 OK
+    eq3: n=2 draw=0.0% gap=100.0% wins 2:0 draws=0
+    eq6: n=2 draw=0.0% gap=0.0% wins 1:1 draws=0
+    cross: n=4 draw=0.0% gap=50.0% wins 1:3 draws=0
+  3(4O)-4(3O) vs 3(O4)-4(X3): n=8 draw=0.0% gap=25.0% wins 3:5 draws=0
+    eq3: n=2 draw=0.0% gap=0.0% wins 1:1 draws=0
+    eq6: n=2 draw=0.0% gap=100.0% wins 0:2 draws=0
+    cross: n=4 draw=0.0% gap=0.0% wins 2:2 draws=0
+  3(4O)-4(O3) vs 3(O4)-4(3X): n=8 draw=0.0% gap=25.0% wins 3:5 draws=0
+    eq3: n=2 draw=0.0% gap=0.0% wins 1:1 draws=0
+    eq6: n=2 draw=0.0% gap=100.0% wins 0:2 draws=0
+    cross: n=4 draw=0.0% gap=0.0% wins 2:2 draws=0
+  3(4O)-4(3O) vs 3(X4)-4(X3): n=8 draw=0.0% gap=25.0% wins 3:5 draws=0
+    eq3: n=2 draw=0.0% gap=100.0% wins 0:2 draws=0
+    eq6: n=2 draw=0.0% gap=0.0% wins 1:1 draws=0
+    cross: n=4 draw=0.0% gap=0.0% wins 2:2 draws=0
+  3(4O)-4(O3) vs 3(X4)-4(3X): n=8 draw=0.0% gap=25.0% wins 3:5 draws=0
+    eq3: n=2 draw=0.0% gap=100.0% wins 0:2 draws=0
+    eq6: n=2 draw=0.0% gap=0.0% wins 1:1 draws=0
+    cross: n=4 draw=0.0% gap=0.0% wins 2:2 draws=0
+  3(4O)-4(3O) vs 3(O4)-4(3X): n=8 draw=0.0% gap=50.0% wins 6:2 draws=0
+    eq3: n=2 draw=0.0% gap=100.0% wins 2:0 draws=0
+    eq6: n=2 draw=0.0% gap=100.0% wins 2:0 draws=0
+    cross: n=4 draw=0.0% gap=0.0% wins 2:2 draws=0
+
+MEETING TARGETS (draw_rate < 0.20 and balance_gap <= 0.05):
+  3(4O)-4(3O) vs 3(4X)-4(3X): n=8 draw=0.0% gap=0.0% wins 4:4 draws=0
