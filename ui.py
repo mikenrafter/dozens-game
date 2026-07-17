@@ -12,62 +12,53 @@ import time
 import tty
 
 import state
+import theme
 from bots import bot_choose
 from sequences import distance_to_win, pattern_census
-from win import best_pattern, occurrences, player_wins, top_win_patterns, winner_of
-
-# Run highlight colors (fg); backgrounds get a light blend toward these.
-RUN_RGB: tuple[tuple[int, int, int], ...] = (
-    (130, 210, 220),  # water / sky
-    (210, 185, 95),   # sand trap
-    (200, 150, 200),  # flag accent
-    (115, 175, 125),  # fairway (muted, not lime)
+from win import (
+    best_pattern,
+    is_contested,
+    occurrences,
+    player_wins,
+    top_win_patterns,
+    winner_of,
 )
+
 RUN_TINT = 0.16  # how much run color bleeds into stone bg
 
-# Golf palette: per-player fairway + matching panel fills.
-TERMINAL_BASELINE_RGB = (24, 24, 24)
-_FAIRWAY_P1_RGB = (82, 74, 58)   # sand fairway base
-_FAIRWAY_P2_RGB = (46, 72, 48)   # green fairway base
-FAIRWAY_MUTE = 0.3                # blend toward baseline before use
-BOX_P1_FG_RGB = (238, 234, 222)  # light warm text on muted sand panel
-BOX_P2_FG_RGB = (245, 242, 235)  # light text on muted green panel
-STONE_FG_RGB = (228, 224, 214)   # warm off-white on tape stones
-
-# Set after _blend below: STONE_P1_BG_RGB, STONE_P2_BG_RGB
+# Re-export baseline sizing constants (theme-independent).
+TERMINAL_BASELINE_RGB = theme.TERMINAL_BASELINE_RGB
+FAIRWAY_MUTE = theme.FAIRWAY_MUTE
 
 TAPE_BASE = 40
 TAPE_GAP = 6  # stripe pad + 1 box column before controls (>5 striped cols)
 TAPE_EXPAND_STEP = 5
 TAPE_EXPAND_MARGIN = 5  # expand when display reaches slots − this
-CONTROLS_WIDTH = 22  # "[x] (win) [*] ..." reserve
+CONTROLS_WIDTH = 24  # "[x] (smooch) [*] ..." reserve (fits golf + kissy tags)
 MIN_TERMINAL_COLS = TAPE_BASE + TAPE_GAP + CONTROLS_WIDTH + 4
 
 RESET = "\033[0m"
 DIM = "\033[2m"
 BOLD = "\033[1m"
+STRIKE = "\033[9m"
 CLEAR = "\033[2J\033[H"
 HIDE = "\033[?25l"
 SHOW = "\033[?25h"
-
-# Census truecolor on each player's muted panel background.
-_CENSUS_ON_P1: dict[str, tuple[int, int, int]] = {
-    "green": (95, 205, 105),
-    "yellow": (255, 215, 75),
-    "red": (255, 115, 95),
-    "gray": (178, 172, 158),
-}
-_CENSUS_ON_P2: dict[str, tuple[int, int, int]] = {
-    "green": (155, 255, 168),
-    "yellow": (255, 236, 132),
-    "red": (255, 148, 138),
-    "gray": (178, 198, 182),
-}
 
 CENSUS_COLS = 4  # patterns per row in the census grid
 CENSUS_CELL_WIDTH = 6  # visible chars per cell
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _WILD = "\u22c5"  # ⋅ dot operator
+_HEART = "\u2665"  # ♥ — depth markers + kissy run wilds (not art hearts)
+
+# Unicode block-art heart: ~7 wide × 3 tall (no ♥ glyph).
+_HEART_ART = (
+    " ██ ██ ",
+    "███████",
+    " ▀███▀ ",
+)
+_HEART_ART_COUNT = 3
+_HEART_ART_GAP = " "
 
 
 def _rgb_fg(r: int, g: int, b: int) -> str:
@@ -86,20 +77,14 @@ def _blend(
     )
 
 
-def _muted_fairway(color: tuple[int, int, int]) -> tuple[int, int, int]:
-    return _blend(TERMINAL_BASELINE_RGB, color, 1.0 - FAIRWAY_MUTE)
-
-
-STONE_P1_BG_RGB = _muted_fairway(_FAIRWAY_P1_RGB)
-STONE_P2_BG_RGB = _muted_fairway(_FAIRWAY_P2_RGB)
-
-
 def _player_box_bg(player: int) -> tuple[int, int, int]:
-    return STONE_P1_BG_RGB if player == state.P1 else STONE_P2_BG_RGB
+    t = theme.get()
+    return t.stone_p1_bg if player == state.P1 else t.stone_p2_bg
 
 
 def _player_box_fg(player: int) -> tuple[int, int, int]:
-    return BOX_P1_FG_RGB if player == state.P1 else BOX_P2_FG_RGB
+    t = theme.get()
+    return t.box_p1_fg if player == state.P1 else t.box_p2_fg
 
 
 def _player_box_edge_bg(player: int) -> tuple[int, int, int]:
@@ -120,12 +105,17 @@ def _box_dim_style(player: int) -> str:
     return _rgb_bg(*_player_box_bg(player)) + _rgb_fg(*dim_fg)
 
 
-def _stone_bg_rgb(index: int) -> tuple[int, int, int]:
-    return STONE_P1_BG_RGB if index % 2 == 0 else STONE_P2_BG_RGB
+def _stone_bg_rgb(index: int, prefix_len: int = 0) -> tuple[int, int, int]:
+    """Seat fairway by mover parity; gray under start-with (unowned) stones."""
+    t = theme.get()
+    if index < prefix_len:
+        return t.stone_prefix_bg
+    return t.stone_p1_bg if index % 2 == 0 else t.stone_p2_bg
 
 
 def _run_fg_rgb(run_ri: int) -> tuple[int, int, int]:
-    r, g, b = RUN_RGB[run_ri % len(RUN_RGB)]
+    runs = theme.get().run_rgb
+    r, g, b = runs[run_ri % len(runs)]
     return (min(255, r + 36), min(255, g + 36), min(255, b + 36))
 
 
@@ -152,26 +142,30 @@ def _format_stone(
     run_ri: int | None = None,
     *,
     dim: bool = False,
+    prefix_len: int = 0,
 ) -> str:
-    bg = _stone_bg_rgb(index)
+    t = theme.get()
+    bg = _stone_bg_rgb(index, prefix_len)
     if run_ri is not None:
-        tint = RUN_RGB[run_ri % len(RUN_RGB)]
+        tint = t.run_rgb[run_ri % len(t.run_rgb)]
         bg = _blend(bg, tint, RUN_TINT)
         fg = _run_fg_rgb(run_ri)
     elif dim:
-        fg = tuple(int(c * 0.58) for c in STONE_FG_RGB)  # type: ignore[assignment]
+        fg = tuple(int(c * 0.58) for c in t.stone_fg)  # type: ignore[assignment]
     else:
-        fg = STONE_FG_RGB
+        fg = t.stone_fg
     style = _rgb_bg(*bg) + _rgb_fg(*fg)
     if not dim and ch.upper() in state.SYMBOLS:
         style = BOLD + style
     return style + ch
 
 
-def _format_empty_slot(index: int) -> str:
-    bg = _stone_bg_rgb(index)
-    fg = tuple(int(c * 0.32) for c in STONE_FG_RGB)  # type: ignore[assignment]
+def _format_empty_slot(index: int, prefix_len: int = 0) -> str:
+    t = theme.get()
+    bg = _stone_bg_rgb(index, prefix_len)
+    fg = tuple(int(c * 0.32) for c in t.stone_fg)  # type: ignore[assignment]
     return _rgb_bg(*bg) + _rgb_fg(*fg) + " "
+
 
 
 def tape_slots_for(display_len: int) -> int:
@@ -206,8 +200,12 @@ def paint_tape(
     display: str,
     spans: list[tuple[int, int]],
     tape_slots: int,
+    prefix_len: int = 0,
 ) -> str:
-    """Fixed-width tape with per-mover stripes and light run tinting."""
+    """Fixed-width tape with per-mover stripes and light run tinting.
+
+    Columns in ``[0, prefix_len)`` use gray fairway (start-with / unowned).
+    """
     run_at = [-1] * len(display)
     for ri, (a, b) in enumerate(sorted(spans)):
         for i in range(a, min(b, len(display))):
@@ -215,7 +213,7 @@ def paint_tape(
 
     parts: list[str] = []
     for i in range(tape_slots):
-        if i < len(display):
+        if i < len(display) and display[i] != " ":
             ch = display[i]
             parts.append(
                 _format_stone(
@@ -223,16 +221,22 @@ def paint_tape(
                     i,
                     run_at[i] if run_at[i] >= 0 else None,
                     dim=ch.islower(),
+                    prefix_len=prefix_len,
                 )
             )
         else:
-            parts.append(_format_empty_slot(i))
+            parts.append(_format_empty_slot(i, prefix_len))
     return "".join(parts)
 
 
-def paint(board: str, spans: list[tuple[int, int]], tape_slots: int) -> str:
+def paint(
+    board: str,
+    spans: list[tuple[int, int]],
+    tape_slots: int,
+    prefix_len: int = 0,
+) -> str:
     """Tape for the current board only (no lookahead), fixed width."""
-    return paint_tape(board, spans, tape_slots)
+    return paint_tape(board, spans, tape_slots, prefix_len=prefix_len)
 
 
 def _decode_key(ch: str) -> str:
@@ -246,14 +250,26 @@ def _decode_key(ch: str) -> str:
             return "right"
         if rest == "[D":
             return "left"
+        if rest == "[3":
+            more = sys.stdin.read(1)
+            if more == "~":
+                return "delete"
         return "esc"
     if ch in ("\r", "\n"):
         return "enter"
+    if ch == " ":
+        return "space"
     if ch in ("q", "Q", "\x03"):
         return "quit"
     if ch in ("\x7f", "\b"):
         return "backspace"
     return ch
+
+
+_PLAY_X_KEYS = frozenset({"x", "X", "1", "!"})
+_PLAY_O_KEYS = frozenset({"o", "O", "2", "0", ")", "@"})
+_PLAY_NOW_KEYS = _PLAY_X_KEYS | _PLAY_O_KEYS
+_CONFIRM_KEYS = frozenset({"enter", "space"})
 
 
 def poll_key(timeout: float = 0.0) -> str | None:
@@ -266,19 +282,124 @@ def poll_key(timeout: float = 0.0) -> str | None:
 
 def interruptible_sleep(seconds: float) -> bool:
     """Sleep while polling for quit. Returns True if q was pressed."""
+    return sleep_poll(seconds, frozenset({"quit"})) == "quit"
+
+
+def sleep_poll(seconds: float, watch: frozenset[str] | None = None) -> str | None:
+    """Sleep while polling stdin. Return first watched key (default: quit), else None."""
+    wanted = watch if watch is not None else frozenset({"quit"})
     end = time.monotonic() + seconds
     while True:
         remaining = end - time.monotonic()
         if remaining <= 0:
-            return False
-        if poll_key(min(remaining, 0.05)) == "quit":
-            return True
+            return None
+        key = poll_key(min(remaining, 0.05))
+        if key is not None and key in wanted:
+            return key
 
 
 def read_key() -> str:
     key = poll_key(None)
     assert key is not None
     return key
+
+
+def _is_text_key(key: str) -> bool:
+    return key == "space" or (len(key) == 1 and key.isprintable())
+
+
+# Single-key menu / play bindings — don't delay these waiting for a paste tail.
+_NO_PASTE_GRACE = frozenset(
+    {
+        "x",
+        "X",
+        "o",
+        "O",
+        "1",
+        "2",
+        "0",
+        ")",
+        "!",
+        "@",
+        "c",
+        "C",
+        "?",
+        "q",
+        "Q",
+        "space",
+    }
+)
+
+
+def read_key_burst(
+    first: str | None = None,
+    window_s: float = 0.12,
+    *,
+    paste_grace_s: float = 0.22,
+) -> list[str]:
+    """Read keys, coalescing a paste that arrives as a rapid stream.
+
+    After the first key, peek longer when it looks printable so the leading
+    character of a paste is not handled alone before the rest arrives. If that
+    peek still only yields one text key, wait ``paste_grace_s`` more — many
+    terminals deliver the first paste byte well ahead of the rest.
+    """
+    keys: list[str] = []
+    if first is not None:
+        keys.append(first)
+    else:
+        keys.append(read_key())
+    first_key = keys[0]
+    # Paste streams often deliver the first glyph slightly ahead of the rest.
+    peek = 0.1 if _is_text_key(first_key) else 0.02
+    nxt = poll_key(peek)
+    if (
+        nxt is None
+        and paste_grace_s > 0
+        and _is_text_key(first_key)
+        and first_key not in _NO_PASTE_GRACE
+    ):
+        # Second chance: leading paste byte can land alone for 100–200ms.
+        nxt = poll_key(paste_grace_s)
+    if nxt is None:
+        return keys
+    keys.append(nxt)
+    end = time.monotonic() + window_s
+    while True:
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            break
+        nxt = poll_key(remaining)
+        if nxt is None:
+            break
+        keys.append(nxt)
+        # Keep extending while the stream is hot.
+        end = time.monotonic() + window_s
+    return keys
+
+
+def copy_to_clipboard(text: str) -> bool:
+    """Best-effort clipboard copy. Returns True on success."""
+    import subprocess
+
+    payloads = (
+        (["wl-copy"], text),
+        (["xclip", "-selection", "clipboard"], text),
+        (["pbcopy"], text),
+    )
+    for cmd, payload in payloads:
+        try:
+            subprocess.run(
+                cmd,
+                input=payload.encode(),
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True
+        except (FileNotFoundError, subprocess.CalledProcessError, OSError):
+            continue
+    return False
 
 
 def visible_width(text: str) -> int:
@@ -292,31 +413,67 @@ def pad_visible(text: str, width: int) -> str:
     return text + (" " * pad)
 
 
-def seat_short_name(player: int, bots: dict[int, int]) -> str:
+def seat_short_name(
+    player: int, bots: dict[int, int], *, restore: str = RESET
+) -> str:
+    t = theme.get()
     if player in bots:
-        return f"bot-{bots[player]}"
-    return f"player {player + 1}"
+        return f"{t.bot_noun}{_bot_depth_suffix(bots[player], restore=restore)}"
+    return f"{t.human_noun} {player + 1}"
 
 
-def seat_label(player: int, bots: dict[int, int], human: int | None = None) -> str:
+def _bot_depth_suffix(depth: int, *, restore: str = RESET) -> str:
+    """Golf: '-4'. Kissy: ' ♥ ♥ ♥ ♥' alternating pink/red.
+
+    `restore` is re-applied after every heart (and before inter-heart spaces)
+    so panel backgrounds survive — never leave a bare RESET that punches a
+    hole in the box fill.
+    """
+    t = theme.get()
+    if not t.show_hearts:
+        return f"-{depth}"
+    out: list[str] = [restore, " "]
+    for i in range(depth):
+        if i:
+            out.append(" ")
+        color = t.depth_heart_a if i % 2 == 0 else t.depth_heart_b
+        out.append(BOLD + _rgb_fg(*color) + _HEART + restore)
+    return "".join(out)
+
+
+def seat_label(
+    player: int,
+    bots: dict[int, int],
+    human: int | None = None,
+    *,
+    restore: str = RESET,
+) -> str:
     """Persistent seat tag: 'bot-n : goals' or 'player : goals'."""
-    role = state.format_role_goals(state.NAMES[player])
+    t = theme.get()
+    role = state.format_role_goals(
+        state.NAMES[player], state.NAMES[state.other(player)]
+    )
     if player in bots:
-        return f"bot-{bots[player]} : {role}"
-    return f"player : {role}"
+        return (
+            f"{t.bot_noun}{_bot_depth_suffix(bots[player], restore=restore)} : {role}"
+        )
+    return f"{t.human_noun} : {role}"
 
 
 def seat_name(
     player: int,
     bots: dict[int, int],
     human: int | None = None,
+    *,
+    restore: str = RESET,
 ) -> str:
-    return seat_label(player, bots, human)
+    return seat_label(player, bots, human, restore=restore)
 
 
 def census_fg_rgb(distance: int, player: int) -> tuple[int, int, int]:
     """Distance-to-win color tuned for each player's panel background."""
-    palette = _CENSUS_ON_P1 if player == state.P1 else _CENSUS_ON_P2
+    t = theme.get()
+    palette = t.census_p1 if player == state.P1 else t.census_p2
     if distance <= 1:
         return palette["green"]
     if distance == 2:
@@ -330,18 +487,48 @@ def goal_for_length(player: int, length: int) -> tuple[int, str, str]:
     return next(goal for goal in state.GOALS[player] if goal[0] == length)
 
 
-def current_result_tag(board: str, future: str, player: int) -> str:
+def ghost_slot(board_len: int, player: int) -> int:
+    """Nearest unoccupied index this seat can play (P1 even, P2 odd).
+
+    Columns are 0-indexed: P1 owns 1st/3rd/… (odd 1-based), P2 owns 2nd/4th/….
+    """
+    parity = 0 if player == state.P1 else 1
+    slot = board_len
+    if slot % 2 != parity:
+        slot += 1
+    return slot
+
+
+def lookahead_display(board: str, player: int, symbol: str) -> str:
+    """Board with a lowercase ghost on this seat's next playable column."""
+    slot = ghost_slot(len(board), player)
+    return board + (" " * (slot - len(board))) + symbol.lower()
+
+
+def lookahead_future(board: str, player: int, symbol: str) -> str:
+    """Uppercase ghost board used for run/win scoring (spaces = skipped slots)."""
+    slot = ghost_slot(len(board), player)
+    return board + (" " * (slot - len(board))) + symbol
+
+
+def current_result_tag(board: str, symbol: str, player: int, turn: int) -> str:
+    """Result tag for `player` if `turn` plays `symbol` on the turn's next slot."""
+    t = theme.get()
     other = state.other(player)
     if player_wins(board, player) and player_wins(board, other):
-        return "(tie)"
+        return t.tag_tie
     if player_wins(board, player):
-        return "(won)"
-    future_result = winner_of(future, player)
+        return t.tag_won
+    # Contemplated stone is always placed on the seat-to-move's next column.
+    future = lookahead_future(board, turn, symbol)
+    future_result = winner_of(future, turn)
     if future_result == state.DRAW:
-        return "(tie)"
+        return t.tag_tie
     if future_result == player:
-        return "(win)"
-    return "     "
+        return t.tag_win
+    # Pad to longest result tag so controls stay aligned across themes.
+    width = max(len(t.tag_win), len(t.tag_won), len(t.tag_tie))
+    return " " * width
 
 
 def selectable_patterns(entries: list[tuple[str, int]]) -> list[str]:
@@ -359,7 +546,9 @@ def selected_pattern(
 
 def goal_summary(player: int, length: int) -> str:
     _length, anchor, side = goal_for_length(player, length)
-    return state.format_goal(_length, anchor, side)
+    return state.format_goal(
+        _length, anchor, side, other_goals=state.GOALS[state.other(player)]
+    )
 
 
 def label_summaries(player: int) -> tuple[str, str]:
@@ -373,24 +562,27 @@ def format_row(
     symbol: str,
     selected: bool,
     active: bool,
+    turn: int,
     view_index: int,
     tape_slots: int,
     inner_width: int,
     bot_dots: str = "",
+    prefix_len: int = 0,
 ) -> str:
-    future = board + symbol
+    # Pattern highlight: this seat's own next ghost (parity).
+    future = lookahead_future(board, player, symbol)
     _goal_len, anchor, side = goal_for_length(player, length)
     entries = next(items for plen, _a, _s, items in pattern_census(board, player) if plen == length)
     manual_pattern = selected_pattern(entries, view_index)
     best_p, best_spans = best_pattern(future, length, anchor, side)
     chosen_pattern = manual_pattern or best_p
     spans = occurrences(future, chosen_pattern) if chosen_pattern else best_spans
-    display = board + symbol.lower()
+    display = lookahead_display(board, player, symbol)
     stripe_w = stripe_width_for(tape_slots)
-    seq = paint_tape(display, spans, stripe_w)
+    seq = paint_tape(display, spans, stripe_w, prefix_len=prefix_len)
 
     mark = f"[{symbol.lower()}]"
-    result_tag = current_result_tag(board, future, player)
+    result_tag = current_result_tag(board, symbol, player, turn)
     cursor = "[*]" if selected else "[ ]"
     dots = bot_dots.ljust(3) if bot_dots else "   "
     controls_text = f"{mark} {result_tag} {cursor} {dots}"
@@ -406,10 +598,12 @@ def format_row(
     return _finish_box_line(line, inner_width, player)
 
 
-def format_spacer_row(tape_slots: int, inner_width: int, player: int) -> str:
+def format_spacer_row(
+    tape_slots: int, inner_width: int, player: int, prefix_len: int = 0
+) -> str:
     """Fairway stripe row between sequence rows and census (no controls)."""
     stripe_w = stripe_width_for(tape_slots)
-    seq = paint_tape("", [], stripe_w)
+    seq = paint_tape("", [], stripe_w, prefix_len=prefix_len)
     line = seq + _box_fill(1, player)
     return _finish_box_line(line, inner_width, player)
 
@@ -437,15 +631,19 @@ def format_census_cell(
 
     `bolded` — bot thinking marks (top patterns). Independent of whose turn.
     `highlighted` — user ←/→ focus; shaded bg between census fg and panel bg.
+    Contested patterns (claimable by both seats) are struck through.
     """
     ignored = pattern in state.IGNORED_PATTERNS
-    count_text = "-" if ignored or count <= 0 else str(count)
-    if ignored or count <= 0:
-        fg = _CENSUS_ON_P1["gray"] if player == state.P1 else _CENSUS_ON_P2["gray"]
+    contested = is_contested(pattern)
+    count_text = "-" if ignored or contested or count <= 0 else str(count)
+    t = theme.get()
+    palette = t.census_p1 if player == state.P1 else t.census_p2
+    if ignored or contested or count <= 0:
+        fg = palette["gray"]
     else:
         dist = distance_to_win(length, count)
         if length == 4 and dist >= 3:
-            fg = _CENSUS_ON_P1["gray"] if player == state.P1 else _CENSUS_ON_P2["gray"]
+            fg = palette["gray"]
         else:
             fg = census_fg_rgb(dist, player)
     text = census_cell_text(pattern, count_text, length, side)
@@ -455,7 +653,35 @@ def format_census_cell(
         style += _rgb_bg(*bg)
     if bolded:
         style += BOLD
+    if contested:
+        style += STRIKE
     return style + _rgb_fg(*fg) + text + RESET
+
+
+def _heart_art_banner() -> tuple[str, str, str]:
+    """Three block-art hearts side by side (3 rows), for kissy census decor."""
+    return tuple(
+        _HEART_ART_GAP.join(_HEART_ART[r] for _ in range(_HEART_ART_COUNT))
+        for r in range(3)
+    )
+
+
+def _heart_art_width() -> int:
+    return len(_heart_art_banner()[0])
+
+
+def _style_heart_art_row(row: str, player: int) -> str:
+    """Color block-art glyphs; spaces keep panel background."""
+    t = theme.get()
+    color = t.accent if player == state.P1 else t.census_p2["green"]
+    box = _box_style(player)
+    parts: list[str] = [box]
+    for ch in row:
+        if ch == " ":
+            parts.append(box + " ")
+        else:
+            parts.append(box + BOLD + _rgb_fg(*color) + ch)
+    return "".join(parts) + RESET + box
 
 
 def format_census_grid(
@@ -488,7 +714,7 @@ def format_census_grid(
             for p, c in chunk
         ]
         line = box + (RESET + box + "  ").join(cells)
-        lines.append(_finish_box_line(line, inner_width, player))
+        lines.append(line)
     return lines
 
 
@@ -499,10 +725,14 @@ def format_player_census(
     bolded: set[str] | None = None,
     highlighted: set[str] | None = None,
 ) -> list[str]:
-    """Len3/len4 census grids for one seat."""
-    lines: list[str] = []
+    """Len3/len4 census grids for one seat.
+
+    Under --kissy, three 3-tall unicode-art hearts sit horizontally on the
+    first three census rows, right-aligned to the panel's inner edge.
+    """
+    raw: list[str] = []
     for length, _anchor, side, entries in pattern_census(board, player):
-        lines.extend(
+        raw.extend(
             format_census_grid(
                 entries,
                 length,
@@ -513,7 +743,26 @@ def format_player_census(
                 highlighted=highlighted,
             )
         )
-    return lines
+
+    if not theme.get().show_hearts:
+        return [_finish_box_line(line, inner_width, player) for line in raw]
+
+    banner = _heart_art_banner()
+    art_w = _heart_art_width()
+    # Ensure at least 3 rows so the full 3-tall art can paint.
+    while len(raw) < 3:
+        raw.append(_box_style(player))
+
+    out: list[str] = []
+    for i, line in enumerate(raw):
+        if i < 3:
+            art = _style_heart_art_row(banner[i], player)
+            # Gap so art ends flush with the right edge of the inner box.
+            used = visible_width(line) + art_w
+            gap = max(1, inner_width - used)
+            line = line + _box_fill(gap, player) + art
+        out.append(_finish_box_line(line, inner_width, player))
+    return out
 
 
 def max_view_index(board: str, player: int | None = None) -> int:
@@ -532,16 +781,29 @@ def status_line(
     bots: dict[int, int],
     thinking: bool,
 ) -> str:
-    who = seat_short_name(turn, bots)
+    t = theme.get()
+    # Status sits on the default terminal bg; restore BOLD after depth hearts
+    # so the rest of the line stays bold when wrapped below.
+    who = seat_short_name(turn, bots, restore=BOLD)
     if winner is None:
         if thinking:
-            return f"{who} thinking"
-        return f"{who}'s turn"
+            return BOLD + f"{who} thinking" + RESET
+        return BOLD + f"{who}'s turn" + RESET
     if winner == state.DRAW:
-        p1 = seat_short_name(state.P1, bots)
-        p2 = seat_short_name(state.P2, bots)
-        return BOLD + f"{p1} DREW with {p2}" + RESET + "  enter setup, q quit"
-    return BOLD + f"{seat_short_name(winner, bots)} won" + RESET + "  enter setup, q quit"
+        p1 = seat_short_name(state.P1, bots, restore=BOLD)
+        p2 = seat_short_name(state.P2, bots, restore=BOLD)
+        return BOLD + t.draw_status(p1, p2) + RESET
+    other = seat_short_name(state.other(winner), bots, restore=BOLD)
+    return (
+        BOLD
+        + t.win_status(seat_short_name(winner, bots, restore=BOLD), other)
+        + RESET
+    )
+
+
+def _dim_ctrl(text: str) -> str:
+    t = theme.get()
+    return _rgb_fg(*t.fg_dim) + text + RESET
 
 
 def control_lines(
@@ -549,23 +811,55 @@ def control_lines(
     winner: int | None,
     bots: dict[int, int],
     thinking: bool,
+    *,
+    human: int | None = None,
+    bot_vbot: bool = False,
+    fast_forward: bool = False,
+    reviewing: bool = False,
 ) -> list[str]:
+    t = theme.get()
     status = status_line(turn, winner, bots, thinking)
-    if winner is not None:
+    human_vs_bot = human is not None and len(bots) == 1
+
+    if winner is not None or reviewing:
         return [
             status,
-            "  enter            return to setup",
+            "  ↑/↓              tape forward / back",
+            f"  ←/→              cycle runs (both {t.human_noun}s)",
+            "  enter/space      return to setup",
+            "",
+            "  C                copy game state",
             "  q                quit",
         ]
-    if turn in bots:
-        if thinking:
-            return [status, "  q                quit"]
-        return [status]
+
+    if bot_vbot:
+        ff = "on (50ms)" if fast_forward else "off"
+        return [
+            status,
+            f"  enter/space      toggle fast-forward ({ff})",
+            f"  ←/→              cycle runs (both {t.human_noun}s)",
+            "",
+            "  C                copy game state",
+            "  q                quit",
+        ]
+
+    # Human turn, or human-vs-bot on the bot's turn (dim play keys only).
+    bot_turn = turn in bots
+    dim_play = human_vs_bot and bot_turn
+
+    def play_line(text: str) -> str:
+        return _dim_ctrl(text) if dim_play else text
+
     return [
         status,
-        "  ↑/↓              select X or O",
-        "  ←/→              cycle runs (both players)",
-        "  enter            play selected stone",
+        play_line("  ↑/↓              select X or O"),
+        play_line(f"  enter/space      play selected {t.stone_noun}"),
+        "",
+        f"  ←/→              cycle runs (both {t.human_noun}s)",
+        play_line("  x/1              play X now"),
+        play_line("  o/2              play O now"),
+        "",
+        "  C                copy game state",
         "  q                quit",
     ]
 
@@ -574,8 +868,10 @@ def format_player_header(
     player: int, bots: dict[int, int], inner_width: int, human: int | None = None
 ) -> str:
     three_desc, four_desc = label_summaries(player)
-    text = f"{seat_short_name(player, bots)} : {three_desc} {four_desc}"
-    return _finish_box_line(_box_style(player) + text, inner_width, player)
+    style = _box_style(player)
+    name = seat_short_name(player, bots, restore=style)
+    text = f"{name} : {three_desc} {four_desc}"
+    return _finish_box_line(style + text, inner_width, player)
 
 
 def section_inner_width(
@@ -585,7 +881,11 @@ def section_inner_width(
     human: int | None,
 ) -> tuple[int, int]:
     """Return (tape_slots, inner_width) for one player panel."""
-    display_len = len(board) + 1
+    # Ghost may sit one column past the append point (off-turn seat).
+    display_len = max(
+        ghost_slot(len(board), state.P1),
+        ghost_slot(len(board), state.P2),
+    ) + 1
     tape_slots = tape_slots_for(display_len)
     row_w = ctrl_col_for(tape_slots) + CONTROLS_WIDTH
     header_w = visible_width(
@@ -605,6 +905,9 @@ def section_inner_width(
                 for p, c in chunk
             ]
             census_w = max(census_w, len("  ".join(cells)))
+    # Kissy: three 3-tall block-art hearts, right-aligned beside the census.
+    if theme.get().show_hearts:
+        census_w += 1 + _heart_art_width()
     return tape_slots, max(row_w, header_w, census_w)
 
 
@@ -649,23 +952,37 @@ def render(
     active_bot: int | None = None,
     bot_dots: str = "",
     view_index: int = 0,
+    prefix_len: int = 0,
+    save_header: str = "",
+    *,
+    bot_vbot: bool = False,
+    fast_forward: bool = False,
+    reviewing: bool = False,
 ) -> str:
     thinking = bool(bot_dots)
     lines: list[str] = []
+    if save_header:
+        t = theme.get()
+        lines.append(_rgb_fg(*t.fg_dim) + save_header + RESET)
     for player in (state.P1, state.P2):
         # Bot thinking marks stay bold on every bot seat, regardless of turn.
         bolded = set(top_win_patterns(board, player, 3)) if player in bots else set()
         # User ←/→ focus shades both players' matching census cells.
         highlighted: set[str] = set()
-        if winner is None and view_index > 0:
+        if view_index > 0:
             for length, _anchor, _side, entries in pattern_census(board, player):
                 picked = selected_pattern(entries, view_index)
                 if picked is not None:
                     highlighted.add(picked)
         tape_slots, inner_width = section_inner_width(board, player, bots, human)
         section_lines = [format_player_header(player, bots, inner_width, human)]
-        active = winner is None and turn == player
-        active_view = view_index if winner is None else 0
+        active = (
+            winner is None
+            and not reviewing
+            and turn == player
+            and turn not in bots
+        )
+        active_view = view_index
         row_specs = ((3, state.SYMBOLS[0], 0), (4, state.SYMBOLS[1], 1))
         for row_n, (length, symbol, idx) in enumerate(row_specs):
             selected = active and choice == idx
@@ -677,14 +994,18 @@ def render(
                     length,
                     symbol,
                     selected,
-                    active,
+                    active or (winner is None and turn == player),
+                    turn=turn if winner is None and not reviewing else turn,
                     view_index=active_view,
                     tape_slots=tape_slots,
                     inner_width=inner_width,
                     bot_dots=dots,
+                    prefix_len=prefix_len,
                 )
             )
-        section_lines.append(format_spacer_row(tape_slots, inner_width, player))
+        section_lines.append(
+            format_spacer_row(tape_slots, inner_width, player, prefix_len=prefix_len)
+        )
         section_lines.extend(
             format_player_census(
                 board,
@@ -697,7 +1018,18 @@ def render(
         lines.extend(box_lines(section_lines, player))
 
     lines.append("")
-    lines.extend(control_lines(turn, winner, bots, thinking))
+    lines.extend(
+        control_lines(
+            turn,
+            winner,
+            bots,
+            thinking,
+            human=human,
+            bot_vbot=bot_vbot,
+            fast_forward=fast_forward,
+            reviewing=reviewing or winner is not None,
+        )
+    )
 
     return CLEAR + HIDE + "\r\n".join(" " + line for line in lines) + "\r\n"
 
@@ -710,10 +1042,23 @@ def run_bot_turn(
     human: int | None,
     animate: bool = True,
     rare_draws: bool = False,
+    mover_advantage: bool = False,
+    prefix_len: int = 0,
+    save_header: str = "",
+    view_index: int = 0,
+    *,
+    bot_vbot: bool = False,
+    fast_forward: bool = False,
+    view_box: list[int] | None = None,
+    ff_box: list[bool] | None = None,
 ) -> tuple[int, int | None, int] | None:
     """Apply one bot move (optionally animated). None if the user quit."""
     depth = bots[turn]
     board_s = "".join(board)
+    if view_box is None:
+        view_box = [view_index]
+    if ff_box is None:
+        ff_box = [fast_forward]
 
     def show_thinking(dots: str, choice: int) -> None:
         sys.stdout.write(
@@ -726,7 +1071,11 @@ def run_bot_turn(
                 human,
                 active_bot=turn,
                 bot_dots=dots,
-                view_index=0,
+                view_index=view_box[0],
+                prefix_len=prefix_len,
+                save_header=save_header,
+                bot_vbot=bot_vbot,
+                fast_forward=ff_box[0],
             )
         )
         sys.stdout.flush()
@@ -747,8 +1096,17 @@ def run_bot_turn(
     thread.start()
     dot_n = 1
     while thread.is_alive():
-        if poll_key(0.05) == "quit":
+        key = poll_key(0.05)
+        if key == "quit":
             return None
+        if key == "left":
+            view_box[0] = max(0, view_box[0] - 1)
+        elif key == "right":
+            view_box[0] = min(max_view_index(board_s), view_box[0] + 1)
+        elif bot_vbot and key in _CONFIRM_KEYS:
+            ff_box[0] = not ff_box[0]
+        elif key in ("c", "C"):
+            copy_to_clipboard(save_header)
         if animate:
             show_thinking("." * dot_n, 0)
             dot_n = 1 if dot_n >= 3 else dot_n + 1
@@ -757,19 +1115,43 @@ def run_bot_turn(
         raise error[0]
     real = choice_result[0]
 
-    if animate:
+    if animate and not ff_box[0]:
         fake = 1 - real
         for n, shown in ((1, fake), (2, real), (3, real)):
             show_thinking("." * n, shown)
-            if interruptible_sleep(random.uniform(0.2, 0.6)):
+            hit = sleep_poll(
+                random.uniform(0.2, 0.6),
+                frozenset({"quit", "enter", "space", "left", "right"}),
+            )
+            if hit == "quit":
                 return None
+            if hit == "left":
+                view_box[0] = max(0, view_box[0] - 1)
+            elif hit == "right":
+                view_box[0] = min(max_view_index(board_s), view_box[0] + 1)
+            elif bot_vbot and hit in _CONFIRM_KEYS:
+                ff_box[0] = not ff_box[0]
+    elif animate and ff_box[0]:
+        show_thinking("...", real)
 
-    nturn, nwinner = state.apply_move(board, turn, real, rare_draws=rare_draws)
+    nturn, nwinner = state.apply_move(
+        board,
+        turn,
+        real,
+        rare_draws=rare_draws,
+        mover_advantage=mover_advantage,
+    )
     return nturn, nwinner, real
 
 
-def new_game(start_with: list[str] | None = None) -> tuple[list[str], int, int, int, int | None]:
+def new_game(
+    start_with: list[str] | None = None,
+    resume_board: str | None = None,
+) -> tuple[list[str], int, int, int, int | None]:
     state.IGNORED_PATTERNS.clear()
+    if resume_board is not None:
+        board, turn, winner = state.game_from_prefix(list(resume_board))
+        return board, turn, 0, 0, winner
     if start_with:
         board, turn, winner = state.game_from_prefix(start_with)
         return board, turn, 0, 0, winner
@@ -777,6 +1159,8 @@ def new_game(start_with: list[str] | None = None) -> tuple[list[str], int, int, 
 
 
 _REMATCH_DEPTHS = tuple(range(1, 10))
+_END_GRACE_S = 0.4
+_FF_PAUSE_MS = 50
 
 
 def play(
@@ -784,6 +1168,9 @@ def play(
     pause_ms: int = 0,
 ) -> None:
     """Run games via the setup menu until the user quits."""
+    from dataclasses import replace as dc_replace
+
+    from save_state import encode_save
     from setup_menu import GameSetup, prompt_game_setup, setup_to_bots
 
     setup: GameSetup | None = initial_setup
@@ -796,7 +1183,6 @@ def play(
             if setup is None:
                 break
 
-            # Resolve ? stones once per game so rematches can reshuffle.
             prefix: list[str] = []
             for ch in setup.start_with:
                 if ch == "?":
@@ -804,71 +1190,203 @@ def play(
                 else:
                     prefix.append(ch)
 
+            resume = setup.resume_board
+            if resume is not None:
+                setup = dc_replace(setup, resume_board=None)
+                prefix_len = len(setup.start_with)
+            else:
+                prefix_len = len(prefix)
+
             state.set_seat_roles(setup.role_p1, setup.role_p2)
             bots, human = setup_to_bots(setup)
             rare_draws = setup.rare_draws
+            mover_advantage = setup.mover_advantage
             bot_vbot = human is None and len(bots) == 2
 
-            board, turn, choice, view_index, winner = new_game(prefix or None)
-
-            while True:
-                if winner is None and turn in bots:
-                    result = run_bot_turn(
-                        board,
-                        turn,
-                        winner,
-                        bots,
-                        human,
-                        animate=True,
-                        rare_draws=rare_draws,
-                    )
-                    if result is None:
-                        return
-                    turn, winner, _ = result
-                    choice = 0
-                    if bot_vbot and winner is None and pause_ms > 0:
-                        if interruptible_sleep(pause_ms / 1000.0):
-                            return
-                    continue
-
-                sys.stdout.write(
-                    render(
-                        "".join(board),
-                        turn,
-                        choice,
-                        winner,
-                        bots,
-                        human,
-                        view_index=view_index,
-                    )
+            prev_adv = state.MOVER_ADVANTAGE
+            prev_rare = state.RARE_DRAWS
+            state.MOVER_ADVANTAGE = mover_advantage
+            state.RARE_DRAWS = rare_draws
+            try:
+                board, turn, choice, view_index, winner = new_game(
+                    None if resume else (prefix or None),
+                    resume_board=resume,
                 )
-                sys.stdout.flush()
-                key = read_key()
-                if key == "quit":
-                    return
+                if resume is None:
+                    prefix_len = len(prefix)
+
+                full_tape = "".join(board)
+                tape_pos = len(full_tape)
+                ended_at: float | None = None
                 if winner is not None:
-                    if key == "enter":
-                        break  # back to setup menu
-                    continue
-                if key == "up":
-                    choice = 0
-                elif key == "down":
-                    choice = 1
-                elif key == "left":
-                    view_index = max(0, view_index - 1)
-                elif key == "right":
-                    view_index = min(
-                        max_view_index("".join(board)), view_index + 1
+                    ended_at = time.monotonic()
+                view_box = [view_index]
+                ff_box = [False]
+
+                def make_header(board_s: str | None = None) -> str:
+                    assert setup is not None
+                    return encode_save(
+                        board=board_s if board_s is not None else full_tape,
+                        start_with=setup.start_with,
+                        role_p1=setup.role_p1,
+                        role_p2=setup.role_p2,
+                        p1_depth=setup.p1_depth,
+                        p2_depth=setup.p2_depth,
+                        rare_draws=rare_draws,
+                        mover_advantage=mover_advantage,
                     )
-                elif key == "enter":
-                    # Only humans play stones; bots are handled above.
-                    if turn in bots:
+
+                def display_board() -> str:
+                    if winner is not None:
+                        return full_tape[:tape_pos]
+                    return "".join(board)
+
+                def sync_full_tape() -> None:
+                    nonlocal full_tape, tape_pos
+                    full_tape = "".join(board)
+                    tape_pos = len(full_tape)
+
+                def redraw() -> None:
+                    board_s = display_board()
+                    snap_turn = (
+                        state.P1 if len(board_s) % 2 == 0 else state.P2
+                    )
+                    sys.stdout.write(
+                        render(
+                            board_s,
+                            snap_turn if winner is None else turn,
+                            choice,
+                            winner,
+                            bots,
+                            human,
+                            view_index=view_box[0],
+                            prefix_len=min(prefix_len, len(board_s)),
+                            save_header=make_header(
+                                full_tape if winner is not None else board_s
+                            ),
+                            bot_vbot=bot_vbot,
+                            fast_forward=ff_box[0],
+                            reviewing=winner is not None,
+                        )
+                    )
+                    sys.stdout.flush()
+
+                while True:
+                    save_header = make_header()
+                    view_index = view_box[0]
+                    fast_forward = ff_box[0]
+                    if winner is None and turn in bots:
+                        result = run_bot_turn(
+                            board,
+                            turn,
+                            winner,
+                            bots,
+                            human,
+                            animate=True,
+                            rare_draws=rare_draws,
+                            mover_advantage=mover_advantage,
+                            prefix_len=prefix_len,
+                            save_header=save_header,
+                            view_index=view_index,
+                            bot_vbot=bot_vbot,
+                            fast_forward=fast_forward,
+                            view_box=view_box,
+                            ff_box=ff_box,
+                        )
+                        if result is None:
+                            return
+                        turn, winner, _ = result
+                        sync_full_tape()
+                        choice = 0
+                        if winner is not None:
+                            ended_at = time.monotonic()
+                            continue
+                        if bot_vbot:
+                            delay = (
+                                _FF_PAUSE_MS if ff_box[0] else max(pause_ms, 0)
+                            )
+                            if delay > 0:
+                                hit = sleep_poll(
+                                    delay / 1000.0,
+                                    frozenset({"quit", "enter", "space"}),
+                                )
+                                if hit == "quit":
+                                    return
+                                if hit in _CONFIRM_KEYS:
+                                    ff_box[0] = not ff_box[0]
                         continue
-                    turn, winner = state.apply_move(
-                        board, turn, choice, rare_draws=rare_draws
-                    )
-                    choice = 0
-                    view_index = 0
+
+                    redraw()
+                    key = read_key()
+                    if key == "quit":
+                        return
+                    if key in ("c", "C"):
+                        copy_to_clipboard(
+                            make_header(
+                                full_tape if winner is not None else display_board()
+                            )
+                        )
+                        continue
+
+                    if winner is not None:
+                        if (
+                            ended_at is not None
+                            and time.monotonic() - ended_at < _END_GRACE_S
+                            and key in _CONFIRM_KEYS
+                        ):
+                            continue
+                        if key in _CONFIRM_KEYS:
+                            break  # back to setup menu
+                        if key == "up":
+                            tape_pos = min(len(full_tape), tape_pos + 1)
+                        elif key == "down":
+                            tape_pos = max(0, tape_pos - 1)
+                        elif key == "left":
+                            view_box[0] = max(0, view_box[0] - 1)
+                        elif key == "right":
+                            view_box[0] = min(
+                                max_view_index(display_board()), view_box[0] + 1
+                            )
+                        continue
+
+                    if bot_vbot and key in _CONFIRM_KEYS:
+                        ff_box[0] = not ff_box[0]
+                        continue
+
+                    if key == "up":
+                        if turn not in bots:
+                            choice = 0
+                    elif key == "down":
+                        if turn not in bots:
+                            choice = 1
+                    elif key == "left":
+                        view_box[0] = max(0, view_box[0] - 1)
+                    elif key == "right":
+                        view_box[0] = min(
+                            max_view_index("".join(board)), view_box[0] + 1
+                        )
+                    elif key in _CONFIRM_KEYS or key in _PLAY_NOW_KEYS:
+                        if turn in bots:
+                            continue
+                        if key in _PLAY_X_KEYS:
+                            choice = 0
+                        elif key in _PLAY_O_KEYS:
+                            choice = 1
+                        turn, winner = state.apply_move(
+                            board,
+                            turn,
+                            choice,
+                            rare_draws=rare_draws,
+                            mover_advantage=mover_advantage,
+                        )
+                        sync_full_tape()
+                        choice = 0
+                        if winner is not None:
+                            ended_at = time.monotonic()
+            finally:
+                state.MOVER_ADVANTAGE = prev_adv
+                state.RARE_DRAWS = prev_rare
+                state.IGNORED_PATTERNS.clear()
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
         sys.stdout.write(SHOW + RESET + "\r\n")

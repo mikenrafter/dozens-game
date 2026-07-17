@@ -25,7 +25,7 @@ ROLE_HELP = (
     "no :depth → human player"
 )
 
-HOW_TO_PLAY = f"""{_HTP_HEADING}Kissytape is a local 2-player run-building game on one shared,
+HOW_TO_PLAY = f"""{_HTP_HEADING}Dozens is a local 2-player run-building game on one shared,
 left-to-right tape. Either seat may place X or O on each turn; there is no undo.
 
 Win conditions (role definitions)
@@ -39,7 +39,8 @@ Win conditions (role definitions)
     3X / 3O  3-stone run ending with X / O
   Example: 3(4O)-4(3X) needs three ***O runs and four **X runs.
   Patterns both seats could claim count for neither. If both seats satisfy
-  their win on the same move, the game is a draw.
+  their win on the same move, the game is a draw (unless --mover-advantage
+  awards that win to the player who just moved).
 
 Reading the TUI
   Board (left)     The tape so far. Colored segments are runs in the player's
@@ -58,8 +59,13 @@ Reading the TUI
 
 Controls
   ↑/↓              Select X or O on your turn
+  enter/space      Play selected stone; return to setup after game ends
+
   ←/→              Cycle present runs for both players
-  enter            Play selected stone; return to setup after game ends
+  x/1              Play X now
+  o/2              Play O now
+
+  C                Copy game state
   q                Quit
 
 CLI quick reference
@@ -69,11 +75,13 @@ CLI quick reference
   --instant                 bot vs bot, print final sequence only (skips TUI menu)
   --pause MS                delay between bot moves (bot vs bot TUI)
   --rare-draws              seed rare-draws on in the setup menu
+  --mover-advantage         seed mover-advantage on (vs --rare-draws)
   --start-with STONE…       seed opening stones into the setup menu
+  --resume SAVE             seed / resume from a save string (partial OK)
 """
 
 
-class KissytapeArgumentParser(argparse.ArgumentParser):
+class DozensArgumentParser(argparse.ArgumentParser):
     """Print a styled how-to-play blurb before the normal --help output."""
 
     def print_help(self, file: object | None = None) -> None:
@@ -229,8 +237,8 @@ def resolve_p1_p2(
 
 
 def main() -> None:
-    parser = KissytapeArgumentParser(
-        description="Kissytape — run-building TUI",
+    parser = DozensArgumentParser(
+        description="Dozens — run-building TUI",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     bot_meta = "[ROLE][:depth]"
@@ -277,12 +285,22 @@ def main() -> None:
         action="store_true",
         help="bot vs bot with no delays; print final sequence and winner",
     )
-    parser.add_argument(
+    draw_mode = parser.add_mutually_exclusive_group()
+    draw_mode.add_argument(
         "--rare-draws",
         action="store_true",
         help=(
             "on a would-be draw, ignore the tied leading patterns and keep playing "
-            "from that point; only a true draw once every pattern is exhausted"
+            "from that point; only a true draw once every pattern is exhausted "
+            "(mutually exclusive with --mover-advantage)"
+        ),
+    )
+    draw_mode.add_argument(
+        "--mover-advantage",
+        action="store_true",
+        help=(
+            "on a simultaneous win, award the win to the player who just moved "
+            "(mutually exclusive with --rare-draws)"
         ),
     )
     parser.add_argument(
@@ -292,7 +310,31 @@ def main() -> None:
         default=[],
         help="pre-place opening stones (X, O, or ? for random); pass any number",
     )
+    parser.add_argument(
+        "--resume",
+        metavar="SAVE",
+        default="",
+        help="seed / resume from a save string (partial fields OK)",
+    )
+    # ------------------------------------------------------------------
+    # EASTER EGG — intentionally HIDDEN from --help (argparse.SUPPRESS).
+    # `--kissy` swaps the default Dozens/golf theme for the red+pink
+    # Kissytape theme (KISSYTAPE wordmark, valentine/cupid labels, candy
+    # stones, smooch/kissed/admire tags, unicode hearts by the census).
+    # Do NOT add a visible help= string here; suppress is the point.
+    # ------------------------------------------------------------------
+    parser.add_argument(
+        "--kissy",
+        action="store_true",
+        default=False,
+        help=argparse.SUPPRESS,  # NOT listed in CLI help — on purpose.
+    )
     args = parser.parse_args()
+
+    import theme
+
+    theme.enable_kissy(args.kissy)
+
     variant: int | None = None
     for n in state.VARIANTS:
         if getattr(args, f"variant{n}"):
@@ -318,17 +360,27 @@ def main() -> None:
             )
             sys.exit(1)
         seq, winner = play_instant(
-            bots, rare_draws=args.rare_draws, start_with=start_with
+            bots,
+            rare_draws=args.rare_draws,
+            mover_advantage=args.mover_advantage,
+            start_with=start_with,
         )
         print(seq)
         if winner is None:
             print(f"draw ({len(seq)} moves)")
         else:
-            print(f"{seat_label(winner, bots)} wins")
+            import theme
+
+            print(
+                theme.get().win_status(
+                    seat_label(winner, bots),
+                    seat_label(state.other(winner), bots),
+                )
+            )
         return
 
     if not sys.stdin.isatty() or not sys.stdout.isatty():
-        print("kissytape needs a terminal", file=sys.stderr)
+        print("dozens needs a terminal", file=sys.stderr)
         sys.exit(1)
     try:
         cols = os.get_terminal_size().columns
@@ -338,6 +390,7 @@ def main() -> None:
         pass
 
     from setup_menu import default_setup
+    from save_state import apply_parsed_to_setup, parse_save
 
     # CLI flags seed the setup menu; the TUI is always the place to confirm.
     explicit_roles = bool(args.p1 or args.p2 or args.bot) and variant is None
@@ -348,16 +401,21 @@ def main() -> None:
     initial = default_setup(
         variant=variant,
         rare_draws=args.rare_draws,
+        mover_advantage=args.mover_advantage,
         p1_depth=p1_depth,
         p2_depth=p2_depth,
         role_p1=state.NAMES[state.P1] if explicit_roles else None,
         role_p2=state.NAMES[state.P2] if explicit_roles else None,
         start_with=start_with,
+        import_text=args.resume or "",
     )
     if not explicit_roles:
         initial.advanced = False
         if variant is not None:
             initial.variant = variant
             initial.role_p1, initial.role_p2 = state.VARIANTS[variant]
+    if args.resume:
+        initial = apply_parsed_to_setup(initial, parse_save(args.resume))
+        initial.import_text = args.resume
 
     play(initial_setup=initial, pause_ms=pause_ms)

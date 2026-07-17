@@ -4,12 +4,19 @@
 Ideal: stronger bot (higher depth) wins at 50% + 7%×skill_gap among decisive games.
 Thresholds expand by +0.07 per skill-gap unit (draw and skew slack).
 
-Stages (unordered role pairs; both seat orders always played):
-  top 10 @ depths 3..5, max_gap 1
-  top  8 @ depths 2..6, max_gap 2
-  top  6 @ depths 2..7, max_gap 2
-  top  5 @ depths 2..8, max_gap 2
-  top  5 @ depths 2..9, max_gap 2
+Stages (unique effective matchups; both seat orders always played):
+  top 5 @ depths 3..5, max_gap 1
+  top 5 @ depths 2..6, max_gap 2
+  top 5 @ depths 2..7, max_gap 2
+  top 5 @ depths 2..8, max_gap 2
+  top 5 @ depths 2..9, max_gap 2
+
+Each game is played under three draw-resolution modes (neither / rare /
+mover-advantage). Advancement ranks on the ``neither`` mode; summaries and
+CSV retain all three so players can see who benefits under each rule.
+
+Role-pairs that collapse to the same contested-filtered masks share one slot
+(see `state.effective_pair_key`).
 """
 
 from __future__ import annotations
@@ -21,6 +28,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
 from parallel_games import run_game
+import state
 
 MAX_MOVES = 128
 WORKERS = os.cpu_count() or 4
@@ -28,26 +36,40 @@ BASE_DRAW = 0.14  # draw rate ceiling at equal depth
 BASE_SKEW = 0.07  # allowed |actual - expected| at gap 0
 PER_GAP = 0.07  # +7pp to thresholds and to ideal strong win rate per depth delta
 
-# Top 10 unordered pairs from balance_search.csv (depth-4 equal; corrected
-# engine — simultaneous wins now score as draws instead of mover-priority wins).
+# Rank / advance on the default draw rules; still test rare + mover every game.
+DRAW_MODES: tuple[str, ...] = state.DRAW_MODES
+RANK_MODE = "neither"
+
+# Top unique-effective pairs from balance_search (one role rep per mask key).
 SEED_PAIRS: list[tuple[str, str]] = [
     ("3(4O)-4(3O)", "3(4X)-4(3X)"),
     ("3(4O)-4(3O)", "3(O4)-4(X3)"),
-    ("3(4O)-4(O3)", "3(O4)-4(3X)"),
     ("3(4O)-4(3O)", "3(O4)-4(3X)"),
     ("3(4O)-4(3O)", "3(X4)-4(X3)"),
-    ("3(4O)-4(O3)", "3(X4)-4(3X)"),
-    ("3(4X)-4(3X)", "3(O4)-4(O3)"),
-    ("3(4X)-4(3X)", "3(X4)-4(3O)"),
-    ("3(4X)-4(X3)", "3(O4)-4(3O)"),
     ("3(4O)-4(3O)", "3(X4)-4(3X)"),
 ]
 
+
+def _dedupe_effective(pairs: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Keep first representative of each contested-filtered matchup."""
+    out: list[tuple[str, str]] = []
+    seen: set[tuple[tuple[str, str], tuple[str, str]]] = set()
+    for a, b in pairs:
+        key = state.effective_pair_key(a, b)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((a, b))
+    return out
+
+
+SEED_PAIRS = _dedupe_effective(SEED_PAIRS)
+
 STAGES: list[tuple[int, int, int, int]] = [
     # keep_n, depth_lo, depth_hi, max_gap
-    (10, 3, 5, 1),
-    (8, 2, 6, 2),
-    (6, 2, 7, 2),
+    (5, 3, 5, 1),
+    (5, 2, 6, 2),
+    (5, 2, 7, 2),
     (5, 2, 8, 2),
     (5, 2, 9, 2),
 ]
@@ -238,15 +260,23 @@ def run_stage(
     max_gap: int,
     stage_idx: int,
     rows: list[dict],
-) -> dict[tuple[str, str], PairStats]:
+) -> dict[str, dict[tuple[str, str], PairStats]]:
+    """Play every pair×order×depth under all draw modes.
+
+    Returns ``{draw_mode: {(role_a, role_b): PairStats}}``.
+    """
     modes = depth_modes(lo, hi, max_gap)
-    stats: dict[tuple[str, str], PairStats] = {
-        p: PairStats(role_a=p[0], role_b=p[1]) for p in pairs
+    stats: dict[str, dict[tuple[str, str], PairStats]] = {
+        draw_mode: {
+            p: PairStats(role_a=p[0], role_b=p[1]) for p in pairs
+        }
+        for draw_mode in DRAW_MODES
     }
-    total = len(pairs) * 2 * len(modes)
+    total = len(pairs) * 2 * len(modes) * len(DRAW_MODES)
     print(
         f"\n=== stage {stage_idx}: {len(pairs)} pairs × 2 orders × "
-        f"{len(modes)} depth modes (d={lo}..{hi}, max_gap={max_gap}) "
+        f"{len(modes)} depth modes × {len(DRAW_MODES)} draw modes "
+        f"(d={lo}..{hi}, max_gap={max_gap}) "
         f"= {total} games ({WORKERS} workers) ===",
         flush=True,
     )
@@ -257,14 +287,33 @@ def run_stage(
     for role_a, role_b in pairs:
         for first, second in ((role_a, role_b), (role_b, role_a)):
             for d1, d2 in modes:
-                fut = executor.submit(run_game, first, second, d1, d2, False, MAX_MOVES)
-                futures[fut] = (role_a, role_b, first, second, d1, d2)
+                for draw_mode in DRAW_MODES:
+                    rare, mover = state.draw_mode_flags(draw_mode)
+                    fut = executor.submit(
+                        run_game,
+                        first,
+                        second,
+                        d1,
+                        d2,
+                        rare,
+                        MAX_MOVES,
+                        mover,
+                    )
+                    futures[fut] = (
+                        role_a,
+                        role_b,
+                        first,
+                        second,
+                        d1,
+                        d2,
+                        draw_mode,
+                    )
 
     for fut in as_completed(futures):
-        role_a, role_b, first, second, d1, d2 = futures[fut]
+        role_a, role_b, first, second, d1, d2, draw_mode = futures[fut]
         _, _, _, _, wrole, seq = fut.result()
         length = len(seq)
-        s = stats[(role_a, role_b)]
+        s = stats[draw_mode][(role_a, role_b)]
         s.add(first, second, d1, d2, wrole)
         rows.append(
             {
@@ -272,6 +321,7 @@ def run_stage(
                 "depth_lo": lo,
                 "depth_hi": hi,
                 "max_gap": max_gap,
+                "draw_mode": draw_mode,
                 "role_a": role_a,
                 "role_b": role_b,
                 "first_role": first,
@@ -288,7 +338,7 @@ def run_stage(
         n += 1
         if n % 20 == 0 or n == total:
             print(
-                f"  [{n}/{total}] {first} vs {second} d={d1}/{d2} "
+                f"  [{n}/{total}] {draw_mode} {first} vs {second} d={d1}/{d2} "
                 f"→ {'draw' if wrole is None else wrole} "
                 f"({time.perf_counter()-t0:.0f}s)",
                 flush=True,
@@ -301,12 +351,15 @@ def run_stage(
 
 
 def fmt_pair(s: PairStats) -> str:
-    return f"{s.role_a} vs {s.role_b}"
+    left = state.format_role_goals(s.role_a, s.role_b)
+    right = state.format_role_goals(s.role_b, s.role_a)
+    return f"{left} vs {right}  [{s.role_a} vs {s.role_b}]"
 
 
-def summarize_pair(s: PairStats) -> str:
+def summarize_pair(s: PairStats, *, header_suffix: str = "") -> str:
     parts = [
-        f"{fmt_pair(s)}: skew={s.mean_skew_error:.3f} draw={s.mean_draw_rate:.1%} "
+        f"{fmt_pair(s)}{header_suffix}: skew={s.mean_skew_error:.3f} "
+        f"draw={s.mean_draw_rate:.1%} "
         f"gap1_err={s.gap1_flatness():.3f} {'OK' if s.all_gaps_meet() else ''}"
     ]
     for gap in sorted(s.by_gap):
@@ -330,6 +383,22 @@ def summarize_pair(s: PairStats) -> str:
     return "\n".join(parts)
 
 
+def _equal_depth_edge(s: PairStats) -> str:
+    """Short P1/P2 edge string from gap-0 bucket."""
+    b = s.by_gap.get(0)
+    if b is None or b.games == 0:
+        return "no equal-depth data"
+    wa, wb = b.wins_a, b.wins_b
+    decisive = wa + wb
+    if decisive == 0:
+        return f"all draws (n={b.games})"
+    if wa == wb:
+        return f"even {wa}–{wb}"
+    if wa > wb:
+        return f"P1 edge +{(wa - wb) / decisive:.0%} ({wa}–{wb})"
+    return f"P2 edge +{(wb - wa) / decisive:.0%} ({wa}–{wb})"
+
+
 def main() -> None:
     t_all = time.perf_counter()
     rows: list[dict] = []
@@ -339,41 +408,83 @@ def main() -> None:
         f"draw_max: {BASE_DRAW} + {PER_GAP}*gap",
         f"skew_max: {BASE_SKEW} + {PER_GAP}*gap",
         f"max_moves_draw: {MAX_MOVES}",
+        f"draw_modes: {', '.join(DRAW_MODES)} (rank/advance on {RANK_MODE})",
         "",
     ]
 
     current = list(SEED_PAIRS)
+    # Per-stage rankings for the rank mode only (advancement).
     stage_rankings: list[list[PairStats]] = []
+    # Accumulate every PairStats seen under each draw mode (later stages
+    # overwrite earlier stats for the same pair — deeper sample wins).
+    all_mode_stats: dict[str, dict[tuple[str, str], PairStats]] = {
+        m: {} for m in DRAW_MODES
+    }
+    # Preserve first-seen seating for pairs that drop out before the final stage.
+    ever_pairs: list[tuple[str, str]] = []
+    ever_keys: set[tuple[tuple[str, str], tuple[str, str]]] = set()
 
     with ProcessPoolExecutor(max_workers=WORKERS) as ex:
         for stage_idx, (keep_n, lo, hi, max_gap) in enumerate(STAGES, start=1):
             pairs = current[:keep_n]
+            for p in pairs:
+                key = state.effective_pair_key(*p)
+                if key not in ever_keys:
+                    ever_keys.add(key)
+                    ever_pairs.append(p)
 
-            stats = run_stage(ex, pairs, lo, hi, max_gap, stage_idx, rows)
-            ranked = sorted(stats.values(), key=lambda s: (s.gap1_flatness(), s.score()))
+            by_mode = run_stage(ex, pairs, lo, hi, max_gap, stage_idx, rows)
+            for mode, mode_stats in by_mode.items():
+                all_mode_stats[mode].update(mode_stats)
+
+            ranked = sorted(
+                by_mode[RANK_MODE].values(),
+                key=lambda s: (s.gap1_flatness(), s.score()),
+            )
             stage_rankings.append(ranked)
 
             summary_lines.append(
-                f"STAGE {stage_idx}: keep={keep_n} depths={lo}..{hi} max_gap={max_gap}"
+                f"STAGE {stage_idx}: keep={keep_n} depths={lo}..{hi} "
+                f"max_gap={max_gap} (shown: {RANK_MODE})"
             )
             summary_lines.append(
                 f"  modes: {depth_modes(lo, hi, max_gap)}"
             )
             for i, s in enumerate(ranked, 1):
-                summary_lines.append(f"  #{i} " + summarize_pair(s).replace("\n", "\n     "))
+                summary_lines.append(
+                    f"  #{i} " + summarize_pair(s).replace("\n", "\n     ")
+                )
+                # Compact cross-mode edge line for the same pair.
+                cross = []
+                for mode in DRAW_MODES:
+                    other = by_mode[mode].get((s.role_a, s.role_b))
+                    if other is None:
+                        cross.append(f"{mode}: —")
+                    else:
+                        cross.append(
+                            f"{mode}: {_equal_depth_edge(other)} "
+                            f"gap1={other.gap1_flatness():.3f}"
+                        )
+                summary_lines.append("     draw-modes  " + " | ".join(cross))
             meeting = [s for s in ranked if s.all_gaps_meet()]
             summary_lines.append(f"  meeting_all_gap_thresholds: {len(meeting)}")
             summary_lines.append("")
 
-            # Advance: best keep_n by gap-1 flatness then overall score
+            # Advance: best keep_n distinct effective matchups (rank mode)
             if stage_idx < len(STAGES):
                 next_keep = STAGES[stage_idx][0]
-                current = [(s.role_a, s.role_b) for s in ranked[:next_keep]]
+                current = _dedupe_effective(
+                    [(s.role_a, s.role_b) for s in ranked]
+                )[:next_keep]
+                advanced = set(current)
                 print(
-                    f"→ advancing top {next_keep} pairs to next stage:",
+                    f"→ advancing top {len(current)} unique-effective pairs "
+                    f"to next stage:",
                     flush=True,
                 )
-                for s in ranked[:next_keep]:
+                for s in ranked:
+                    if (s.role_a, s.role_b) not in advanced:
+                        continue
                     print(
                         f"   {fmt_pair(s)} gap1_err={s.gap1_flatness():.3f} "
                         f"skew={s.mean_skew_error:.3f}",
@@ -388,6 +499,7 @@ def main() -> None:
         "depth_lo",
         "depth_hi",
         "max_gap",
+        "draw_mode",
         "role_a",
         "role_b",
         "first_role",
@@ -406,29 +518,68 @@ def main() -> None:
         for row in rows:
             w.writerow(row)
 
-    # Final ranking from last stage
-    final = stage_rankings[-1]
-    summary_lines.append("=" * 72)
-    summary_lines.append("FINAL (stage 5 / top 5 @ 2..9, max_gap=2)")
-    summary_lines.append(
-        f"ranked by gap-1 skew error "
-        f"(ideal strong={expected_strong_share(1):.0%}), then mean skew:"
+    # Final ranking: every unique effective pair ever tested, best→worst on
+    # RANK_MODE, with full per-mode detail (includes earlier-stage dropouts).
+    rank_stats = all_mode_stats[RANK_MODE]
+    final_ranked = sorted(
+        (
+            rank_stats[p]
+            for p in ever_pairs
+            if p in rank_stats
+        ),
+        key=lambda s: (s.gap1_flatness(), s.score()),
     )
-    for i, s in enumerate(final, 1):
-        summary_lines.append(f"#{i} " + summarize_pair(s).replace("\n", "\n   "))
+
+    summary_lines.append("=" * 72)
+    summary_lines.append(
+        f"FINAL (all cascade pairs, ranked by {RANK_MODE} gap-1 skew; "
+        f"ideal strong={expected_strong_share(1):.0%})"
+    )
+    summary_lines.append(
+        "Includes pairs from earlier stages that did not reach the final cut,"
+    )
+    summary_lines.append(
+        "so less-balanced matchups still show who has the advantage."
+    )
     summary_lines.append("")
+    for i, s in enumerate(final_ranked, 1):
+        summary_lines.append(f"#{i} [{RANK_MODE}] " + summarize_pair(s).replace(
+            "\n", "\n   "
+        ))
+        for mode in DRAW_MODES:
+            if mode == RANK_MODE:
+                continue
+            other = all_mode_stats[mode].get((s.role_a, s.role_b))
+            if other is None:
+                summary_lines.append(f"   [{mode}] no data")
+                continue
+            summary_lines.append(
+                f"   [{mode}] " + summarize_pair(other).replace("\n", "\n   ")
+            )
+        # One-line player-facing advantage strip
+        strip = []
+        for mode in DRAW_MODES:
+            other = all_mode_stats[mode].get((s.role_a, s.role_b))
+            label = state.DRAW_MODE_LABELS[mode]
+            if other is None:
+                strip.append(f"{label}: —")
+            else:
+                strip.append(f"{label}: {_equal_depth_edge(other)}")
+        summary_lines.append("   players  " + " | ".join(strip))
+        summary_lines.append("")
+
     summary_lines.append(f"games_played: {len(rows)}")
     summary_lines.append(f"elapsed_s: {elapsed:.2f}")
+    summary_lines.append(f"unique_pairs_tested: {len(ever_pairs)}")
 
-    # Best gap-1 across all stages (flattest 1-depth-apart)
+    # Best gap-1 across all stages (flattest 1-depth-apart) under rank mode
     best_gap1: PairStats | None = None
     best_err = 2.0
-    for ranked in stage_rankings:
-        for s in ranked:
-            err = s.gap1_flatness()
-            if err < best_err:
-                best_err = err
-                best_gap1 = s
+    for s in final_ranked:
+        err = s.gap1_flatness()
+        if err < best_err:
+            best_err = err
+            best_gap1 = s
     if best_gap1 is not None:
         b = best_gap1.by_gap.get(1)
         summary_lines.append("")

@@ -123,19 +123,23 @@ def top_win_patterns(board: str, player: int, n: int = 3) -> list[str]:
     return [p for _, _, _, p in ranked[:n]]
 
 
-def winner_of(board: str, mover: int) -> int | None:
+def winner_of(
+    board: str, mover: int, *, mover_advantage: bool | None = None
+) -> int | None:
     """Who won after mover's stone, if anyone.
 
     Contested patterns never create mutual wins on their own (a pattern claimable
     by both seats counts for neither). But if both seats independently satisfy
-    their own win condition on the same move (via disjoint patterns), it's a
-    simultaneous win — a draw, regardless of who moved. See `state.DRAW`.
+    their own win condition on the same move (via disjoint patterns), that is
+    normally a simultaneous-win draw (`state.DRAW`). With mover advantage, the
+    seat that just played is awarded the win instead.
     """
+    adv = state.MOVER_ADVANTAGE if mover_advantage is None else mover_advantage
     mover_wins = player_wins(board, mover)
     other_p = state.other(mover)
     other_wins = player_wins(board, other_p)
     if mover_wins and other_wins:
-        return state.DRAW
+        return mover if adv else state.DRAW
     if mover_wins:
         return mover
     if other_wins:

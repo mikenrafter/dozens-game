@@ -33,6 +33,37 @@ ROLE_GOALS: dict[str, tuple[tuple[int, str, str], tuple[int, str, str]]] = {
 _CASCADE_PER_GAP = 0.07
 _CASCADE_CSV = Path(__file__).resolve().parent / "balance_cascade.csv"
 
+# Draw-resolution modes tested by the balance engines (and shown to players).
+DRAW_MODES: tuple[str, ...] = ("neither", "rare", "mover")
+DRAW_MODE_LABELS: dict[str, str] = {
+    "neither": "normal",
+    "rare": "rare",
+    "mover": "mover",
+}
+
+
+def draw_mode_flags(mode: str) -> tuple[bool, bool]:
+    """(rare_draws, mover_advantage) for a named draw mode."""
+    if mode == "rare":
+        return True, False
+    if mode == "mover":
+        return False, True
+    if mode == "neither":
+        return False, False
+    raise ValueError(f"unknown draw mode: {mode!r}")
+
+
+def active_draw_mode(*, rare_draws: bool = False, mover_advantage: bool = False) -> str:
+    """Resolve setup/CLI flags to a cascade draw-mode name."""
+    if rare_draws and mover_advantage:
+        raise ValueError("rare_draws and mover_advantage are mutually exclusive")
+    if rare_draws:
+        return "rare"
+    if mover_advantage:
+        return "mover"
+    return "neither"
+
+
 # Token ↔ (length, anchor, side) for advanced role editing.
 _LEN4_TOKEN = {v: k for k, v in _LEN4.items()}
 _LEN3_TOKEN = {v: k for k, v in _LEN3.items()}
@@ -115,28 +146,53 @@ def _ingest_row(
 def _load_cascade_pair_stats(
     path: Path = _CASCADE_CSV,
 ) -> tuple[
-    dict[tuple[str, str], dict[int, dict[str, int]]],
-    dict[tuple[str, str], dict[int, dict[str, int]]],
+    dict[str, dict[tuple[str, str], dict[int, dict[str, int]]]],
+    dict[str, dict[tuple[str, str], dict[int, dict[str, int]]]],
     frozenset[frozenset[str]],
 ]:
-    """Return (final_stage_stats, all_stages_stats, all_unordered_pairs)."""
+    """Return (final_by_mode, all_by_mode, unordered_pairs).
+
+    Rows without a `draw_mode` column (legacy CSV) count as ``neither``.
+    """
+    empty_modes = lambda: {m: {} for m in DRAW_MODES}
+    if not path.exists():
+        return empty_modes(), empty_modes(), frozenset()
     with path.open(newline="") as f:
         rows = list(csv.DictReader(f))
     if not rows:
-        return {}, {}, frozenset()
+        return empty_modes(), empty_modes(), frozenset()
     final_stage = max(int(r["stage"]) for r in rows)
-    final_stats: dict[tuple[str, str], dict[int, dict[str, int]]] = {}
-    all_stats: dict[tuple[str, str], dict[int, dict[str, int]]] = {}
+    final_by_mode: dict[str, dict[tuple[str, str], dict[int, dict[str, int]]]] = (
+        empty_modes()
+    )
+    all_by_mode: dict[str, dict[tuple[str, str], dict[int, dict[str, int]]]] = (
+        empty_modes()
+    )
     unordered: set[frozenset[str]] = set()
     for r in rows:
         unordered.add(frozenset((r["role_a"], r["role_b"])))
-        _ingest_row(all_stats, r)
+        mode = (r.get("draw_mode") or "neither").strip() or "neither"
+        if mode not in all_by_mode:
+            all_by_mode[mode] = {}
+            final_by_mode[mode] = {}
+        _ingest_row(all_by_mode[mode], r)
         if int(r["stage"]) == final_stage:
-            _ingest_row(final_stats, r)
-    return final_stats, all_stats, frozenset(unordered)
+            _ingest_row(final_by_mode[mode], r)
+    return final_by_mode, all_by_mode, frozenset(unordered)
 
 
-_CASCADE_FINAL_STATS, _CASCADE_ALL_STATS, _VALID_PAIRS = _load_cascade_pair_stats()
+_CASCADE_FINAL_BY_MODE, _CASCADE_ALL_BY_MODE, _VALID_PAIRS = _load_cascade_pair_stats()
+
+# Canonical ranking / variant selection uses the default (neither) draw mode.
+_CASCADE_FINAL_STATS = _CASCADE_FINAL_BY_MODE.get("neither", {})
+_CASCADE_ALL_STATS = _CASCADE_ALL_BY_MODE.get("neither", {})
+
+
+def _stats_for_mode(
+    draw_mode: str, *, final: bool = False
+) -> dict[tuple[str, str], dict[int, dict[str, int]]]:
+    store = _CASCADE_FINAL_BY_MODE if final else _CASCADE_ALL_BY_MODE
+    return store.get(draw_mode, {})
 
 
 def _pair_key(
@@ -175,13 +231,17 @@ def pair_advantage(
     role_b: str,
     depth_a: int | None = None,
     depth_b: int | None = None,
+    *,
+    draw_mode: str = "neither",
 ) -> str:
-    """Human-readable edge from cascade games for this pair."""
-    key = _pair_key(role_a, role_b, _CASCADE_FINAL_STATS)
-    store = _CASCADE_FINAL_STATS
+    """Human-readable edge from cascade games for this pair / draw mode."""
+    final_store = _stats_for_mode(draw_mode, final=True)
+    all_store = _stats_for_mode(draw_mode, final=False)
+    key = _pair_key(role_a, role_b, final_store)
+    store = final_store
     if key is None:
-        key = _pair_key(role_a, role_b, _CASCADE_ALL_STATS)
-        store = _CASCADE_ALL_STATS
+        key = _pair_key(role_a, role_b, all_store)
+        store = all_store
     if key is None:
         return "no cascade data for this pair"
     gaps = store[key]
@@ -228,10 +288,139 @@ def pair_advantage(
     )
 
 
-def _variants_from_stats(
+def pair_advantage_all_modes(
+    role_a: str,
+    role_b: str,
+    depth_a: int | None = None,
+    depth_b: int | None = None,
+) -> str:
+    """Compact `base: … | rare: … | mover: …` line for tables."""
+    parts: list[str] = []
+    for mode in DRAW_MODES:
+        label = DRAW_MODE_LABELS[mode]
+        adv = pair_advantage(
+            role_a, role_b, depth_a, depth_b, draw_mode=mode
+        )
+        if adv.startswith("no cascade"):
+            parts.append(f"{label}: —")
+        else:
+            parts.append(f"{label}: {adv}")
+    return " | ".join(parts)
+
+
+_MASK_WILD = "-"  # free cell in effective (opponent-aware) role notation
+_BIT_STONE = ("O", "X")
+
+
+def _matches_goal(pattern: str, length: int, anchor: str, side: str) -> bool:
+    if len(pattern) != length:
+        return False
+    key = pattern[0] if side == "start" else pattern[-1]
+    return key == anchor
+
+
+def _enumerate_family(length: int, anchor: str, side: str) -> list[str]:
+    """All length-`length` patterns for this anchor/side (O=0, X=1, MSB left)."""
+    free = length - 1
+    out: list[str] = []
+    for i in range(1 << free):
+        cells = [_BIT_STONE[(i >> (free - 1 - k)) & 1] for k in range(free)]
+        if side == "start":
+            out.append(anchor + "".join(cells))
+        else:
+            out.append("".join(cells) + anchor)
+    return out
+
+
+def _pattern_claimed_by(
+    pattern: str, goals: tuple[tuple[int, str, str], ...]
+) -> bool:
+    length = len(pattern)
+    return any(
+        goal_len == length and _matches_goal(pattern, goal_len, anchor, side)
+        for goal_len, anchor, side in goals
+    )
+
+
+def effective_goal_mask(
+    length: int,
+    anchor: str,
+    side: str,
+    other_goals: tuple[tuple[int, str, str], ...] | None = None,
+    *,
+    wild: str = _MASK_WILD,
+) -> str:
+    """Tightest pattern mask after dropping patterns the opponent also claims.
+
+    Positions identical across all uncontested family members stay fixed;
+    the rest are `wild` (default `-`). Falls back to the naive single-anchor
+    mask when `other_goals` is omitted or every pattern is contested.
+    """
+    if other_goals is None:
+        if side == "start":
+            return anchor + wild * (length - 1)
+        return wild * (length - 1) + anchor
+
+    kept: list[str] = []
+    for p in _enumerate_family(length, anchor, side):
+        if not _pattern_claimed_by(p, other_goals):
+            kept.append(p)
+    if not kept:
+        if side == "start":
+            return anchor + wild * (length - 1)
+        return wild * (length - 1) + anchor
+
+    chars: list[str] = []
+    for i in range(length):
+        seen = {p[i] for p in kept}
+        chars.append(seen.pop() if len(seen) == 1 else wild)
+    return "".join(chars)
+
+
+def effective_role_signature(role: str, other: str) -> tuple[str, str]:
+    """(len3_mask, len4_mask) for `role` after contestation with `other`."""
+    len4, len3 = ROLE_GOALS[role]
+    other_goals = ROLE_GOALS[other]
+    return (
+        effective_goal_mask(*len3, other_goals),
+        effective_goal_mask(*len4, other_goals),
+    )
+
+
+def effective_pair_key(
+    role_a: str, role_b: str
+) -> tuple[tuple[str, str], tuple[str, str]]:
+    """Order-independent fingerprint of a contested-filtered matchup."""
+    sa = effective_role_signature(role_a, role_b)
+    sb = effective_role_signature(role_b, role_a)
+    return (sa, sb) if sa <= sb else (sb, sa)
+
+
+def unique_effective_pairs() -> list[tuple[str, str]]:
+    """One canonical (role_a, role_b) per distinct effective matchup.
+
+    Skips pairs that share a (length, anchor, side) goal. Among role-pairs
+    that collapse to the same contested-filtered masks, keeps the
+    lexicographically smallest canonical ordering.
+    """
+    best: dict[tuple[tuple[str, str], tuple[str, str]], tuple[str, str]] = {}
+    roles = sorted(ROLE_GOALS)
+    for i, a in enumerate(roles):
+        for b in roles[i + 1 :]:
+            if roles_overlap(a, b):
+                continue
+            key = effective_pair_key(a, b)
+            cand = (a, b) if a < b else (b, a)
+            prev = best.get(key)
+            if prev is None or cand < prev:
+                best[key] = cand
+    return sorted(best.values())
+
+
+def _rank_pair_stats(
     by_pair: dict[tuple[str, str], dict[int, dict[str, int]]],
-) -> dict[int, tuple[str, str]]:
-    """Rank pairs best→worst balanced; variant 1 is the flattest."""
+) -> list[tuple[tuple[float, float, float, int], tuple[str, str]]]:
+    """Sort pairs best→worst: gap-1 flatness, mean skew, draw rate, games."""
     ranked: list[tuple[tuple[float, float, float, int], tuple[str, str]]] = []
     for pair, gaps in by_pair.items():
         total_games = 0
@@ -263,13 +452,55 @@ def _variants_from_stats(
         mean_skew = skew_sum / skew_weight if skew_weight else 1.0
         mean_draw = total_draws / total_games if total_games else 1.0
         ranked.append(((gap1_err, mean_skew, mean_draw, -total_games), pair))
-
     ranked.sort(key=lambda item: item[0])
-    return {i: pair for i, (_, pair) in enumerate(ranked[:5], start=1)}
+    return ranked
 
 
-# Named win-condition variants (--variantN): final cascade stage, best→worst.
-VARIANTS: dict[int, tuple[str, str]] = _variants_from_stats(_CASCADE_FINAL_STATS)
+def _variants_from_stats(
+    primary: dict[tuple[str, str], dict[int, dict[str, int]]],
+    fallback: dict[tuple[str, str], dict[int, dict[str, int]]] | None = None,
+    n: int = 5,
+) -> dict[int, tuple[str, str]]:
+    """Rank pairs best→worst; keep `n` distinct effective matchups.
+
+    Role-pairs that collapse to the same contested-filtered masks share one
+    variant slot (best-ranked representative wins). `fallback` fills remaining
+    slots when `primary` (usually the final cascade stage) lacks enough unique
+    effective keys.
+    """
+    ranked = _rank_pair_stats(primary)
+    if fallback is not None:
+        have = {pair for _, pair in ranked}
+        ranked = ranked + [
+            item for item in _rank_pair_stats(fallback) if item[1] not in have
+        ]
+
+    seen: set[tuple[tuple[str, str], tuple[str, str]]] = set()
+    out: dict[int, tuple[str, str]] = {}
+    for _, pair in ranked:
+        key = effective_pair_key(*pair)
+        if key in seen:
+            continue
+        seen.add(key)
+        out[len(out) + 1] = pair
+        if len(out) >= n:
+            break
+    return out
+
+
+# Named win-condition variants (--variantN): distinct effective matchups,
+# final cascade stage first, then earlier stages to fill (neither-mode rank).
+VARIANTS: dict[int, tuple[str, str]] = _variants_from_stats(
+    _CASCADE_FINAL_STATS, _CASCADE_ALL_STATS, n=5
+)
+
+# Full neither-mode ranking across all cascade stages (unique effective keys).
+# Includes less-balanced matchups so players still see who has the edge.
+ALL_RANKED_PAIRS: list[tuple[str, str]] = list(
+    _variants_from_stats(
+        _CASCADE_FINAL_STATS, _CASCADE_ALL_STATS, n=10_000
+    ).values()
+)
 
 # Default seats = best-balanced pair (variant 1).
 DEFAULT_ORDER: tuple[str, str] = VARIANTS[1]
@@ -295,61 +526,112 @@ DEFAULT_BOT_VBOT_PAUSE_MS = 2000
 _WILD = "\u22c5"  # ⋅
 
 
-def format_goal(length: int, anchor: str, side: str) -> str:
+def _active_wild() -> str:
+    """Theme wild for run cells (⋅ default; ♥ under --kissy)."""
+    try:
+        import theme
+
+        return theme.get().wild
+    except Exception:
+        return _WILD
+
+
+def format_goal(
+    length: int,
+    anchor: str,
+    side: str,
+    *,
+    wild: str | None = None,
+    other_goals: tuple[tuple[int, str, str], ...] | None = None,
+) -> str:
     """Fixed 10-char cell including parens.
 
-    (3  ⋅⋅⋅@s)  need 3 of length-4 end-anchored
-    (3 @⋅⋅⋅s )  need 3 of length-4 start-anchored
-    (4   ⋅⋅@s)  need 4 of length-3 end-anchored
-    (4  @⋅⋅s )  need 4 of length-3 start-anchored
+    With `other_goals`, free cells use `-` and fixed letters reflect the
+    uncontested family (e.g. variant 1 P1 len4 → `(3  X--Os)`).
+    Without an opponent, uses theme wilds and the classic start/end padding:
+      (3  ⋅⋅⋅@s) / (3 @⋅⋅⋅ s) / (4   ⋅⋅@s) / (4  @⋅⋅ s)
     """
     n = NEED[length]
-    wild = _WILD * (length - 1)
+    if other_goals is not None:
+        mask = effective_goal_mask(length, anchor, side, other_goals)
+        # Inner width 8: "{n}{spaces}{mask}s"
+        spaces = 6 - len(mask)
+        if spaces < 0:
+            raise RuntimeError(f"goal mask too long: {mask!r}")
+        inner = f"{n}{' ' * spaces}{mask}s"
+        cell = f"({inner})"
+        if len(cell) != 10:
+            raise RuntimeError(f"goal cell width {len(cell)} != 10: {cell!r}")
+        return cell
+
+    fill = wild if wild is not None else _active_wild()
+    dots = fill * (length - 1)
     if side == "start":
         if length == 4:
-            inner = f"{n} {anchor}{wild}s "  # "3 O⋅⋅⋅s "
+            inner = f"{n} {anchor}{dots} s"  # "3 O⋅⋅⋅ s"
         else:
-            inner = f"{n}  {anchor}{wild}s "  # "4  O⋅⋅s "
+            inner = f"{n}  {anchor}{dots} s"  # "4  O⋅⋅ s"
     else:
         if length == 4:
-            inner = f"{n}  {wild}{anchor}s"  # "3  ⋅⋅⋅Os"
+            inner = f"{n}  {dots}{anchor}s"  # "3  ⋅⋅⋅Os"
         else:
-            inner = f"{n}   {wild}{anchor}s"  # "4   ⋅⋅Os"
+            inner = f"{n}   {dots}{anchor}s"  # "4   ⋅⋅Os"
     cell = f"({inner})"
     if len(cell) != 10:
         raise RuntimeError(f"goal cell width {len(cell)} != 10: {cell!r}")
     return cell
 
 
-def format_role_goals(role: str) -> str:
-    """e.g. '3(4O)-4(3O)' → '(4   ⋅⋅Os) (3  ⋅⋅⋅Os)'."""
+def format_role_goals(
+    role: str,
+    other_role: str | None = None,
+    *,
+    wild: str | None = None,
+) -> str:
+    """e.g. variant 1 vs partner → '(4   --Os) (3  X--Os)'."""
     len4, len3 = ROLE_GOALS[role]
+    other = ROLE_GOALS[other_role] if other_role is not None else None
     # Length-3 goal (need 4) first, then length-4 goal (need 3).
-    return f"{format_goal(*len3)} {format_goal(*len4)}"
+    return (
+        f"{format_goal(*len3, wild=wild, other_goals=other)} "
+        f"{format_goal(*len4, wild=wild, other_goals=other)}"
+    )
 
 
 def format_variants_table() -> str:
-    """CLI help table: --variantN rows with equal-depth advantage, best→worst."""
-    if not VARIANTS:
+    """CLI help: curated --variantN rows, then remaining cascade matchups.
+
+    Advantages are shown for base / rare-draws / mover-advantage modes when
+    cascade data exists for that mode (legacy CSVs only populate ``base``).
+    """
+    if not ALL_RANKED_PAIRS and not VARIANTS:
         return ""
-    rows: list[tuple[str, str, str, str, str]] = []
-    for n, (a, b) in VARIANTS.items():
-        rows.append(
-            (
-                f"--variant{n}",
-                format_role_goals(a),
-                "vs",
-                format_role_goals(b),
-                pair_advantage(a, b),
-            )
-        )
-    widths = [max(len(row[i]) for row in rows) for i in range(5)]
-    lines = ["Balanced variants (best → worst):"]
-    for flag, left, vs, right, adv in rows:
-        lines.append(
-            f"  {flag:<{widths[0]}}  {left:<{widths[1]}}  {vs}  "
-            f"{right:<{widths[3]}}  {adv}"
-        )
+
+    variant_of = {pair: n for n, pair in VARIANTS.items()}
+    # Prefer VARIANTS seating when the same effective key appears in both.
+    by_key: dict[
+        tuple[tuple[str, str], tuple[str, str]], tuple[str, str]
+    ] = {}
+    ordered: list[tuple[str, str]] = []
+    for pair in list(VARIANTS.values()) + ALL_RANKED_PAIRS:
+        key = effective_pair_key(*pair)
+        if key in by_key:
+            continue
+        by_key[key] = pair
+        ordered.append(pair)
+
+    lines = [
+        "Balanced matchups (best → worst; advantages: base | rare | mover):",
+    ]
+    for pair in ordered:
+        a, b = pair
+        n = variant_of.get(pair)
+        flag = f"--variant{n}" if n is not None else "(cascade)"
+        left = format_role_goals(a, b)
+        right = format_role_goals(b, a)
+        adv = pair_advantage_all_modes(a, b)
+        lines.append(f"  {flag}  {left}  vs  {right}")
+        lines.append(f"           {adv}")
     return "\n".join(lines)
 
 
@@ -358,9 +640,18 @@ def format_variants_table() -> str:
 IGNORED_PATTERNS: set[str] = set()
 
 # Sentinel: a simultaneous win (both seats satisfy their win condition on the
-# same move). Always a draw, regardless of who moved. Distinct from both a
-# real seat index (0/1) and None (no result yet, game continues).
+# same move). By default this is a draw, regardless of who moved. Distinct from
+# both a real seat index (0/1) and None (no result yet, game continues).
+# With `MOVER_ADVANTAGE`, `winner_of` awards that seat to the mover instead.
 DRAW: int = -1
+
+# When True, a simultaneous win is awarded to the player who just moved.
+# Mutually exclusive with --rare-draws at the CLI / setup layer.
+MOVER_ADVANTAGE: bool = False
+
+# When True, simultaneous wins blacklist their patterns and play continues
+# (see apply_move). Bots read this so search can pass through those states.
+RARE_DRAWS: bool = False
 
 
 def set_seat_roles(role_p1: str, role_p2: str) -> None:
@@ -409,7 +700,11 @@ def game_from_prefix(prefix: list[str]) -> tuple[list[str], int, int | None]:
 
 
 def apply_move(
-    board: list[str], turn: int, choice: int, rare_draws: bool = False
+    board: list[str],
+    turn: int,
+    choice: int,
+    rare_draws: bool = False,
+    mover_advantage: bool | None = None,
 ) -> tuple[int, int | None]:
     """Append the chosen symbol. Returns (next_turn, result).
 
@@ -422,13 +717,20 @@ def apply_move(
     `IGNORED_PATTERNS`) and re-checked — if that resolves to a single winner
     or no winner, play continues from here; if ties keep recurring until every
     countable pattern is exhausted, it settles into a genuine (robust) draw.
+
+    With mover advantage (see `MOVER_ADVANTAGE`), a simultaneous win is awarded
+    to `turn` instead of drawing. Mutually exclusive with `rare_draws`.
     """
     from win import winner_of, winning_patterns
+
+    adv = MOVER_ADVANTAGE if mover_advantage is None else mover_advantage
+    if rare_draws and adv:
+        raise ValueError("rare_draws and mover_advantage are mutually exclusive")
 
     board.append(SYMBOLS[choice])
     board_s = "".join(board)
 
-    w = winner_of(board_s, turn)
+    w = winner_of(board_s, turn, mover_advantage=adv)
     while w == DRAW and rare_draws:
         pats = set(winning_patterns(board_s, turn)) | set(
             winning_patterns(board_s, other(turn))
@@ -437,7 +739,7 @@ def apply_move(
         if not new:
             break  # nothing left to ignore — robust draw
         IGNORED_PATTERNS.update(new)
-        w = winner_of(board_s, turn)
+        w = winner_of(board_s, turn, mover_advantage=False)
 
     if w == DRAW:
         return other(turn), DRAW
@@ -451,6 +753,7 @@ def play_instant(
     max_moves: int = 128,
     *,
     rare_draws: bool = False,
+    mover_advantage: bool = False,
     max_epochs: int = 64,
     start_with: list[str] | None = None,
 ) -> tuple[str, int | None]:
@@ -462,6 +765,12 @@ def play_instant(
     """
     from bots import bot_choose
     from win import best_pattern, is_contested
+
+    global MOVER_ADVANTAGE
+    global RARE_DRAWS
+
+    if rare_draws and mover_advantage:
+        raise ValueError("rare_draws and mover_advantage are mutually exclusive")
 
     def enumerate_family(length: int, anchor: str, side: str) -> list[str]:
         # O=0, X=1 over free cells, leftmost free cell is MSB.
@@ -487,8 +796,12 @@ def play_instant(
         return pats
 
     prev_ignored = set(IGNORED_PATTERNS)
+    prev_adv = MOVER_ADVANTAGE
+    prev_rare = RARE_DRAWS
     try:
         IGNORED_PATTERNS.clear()
+        MOVER_ADVANTAGE = mover_advantage
+        RARE_DRAWS = rare_draws
         countable_all = countable_patterns_for_current_roles() if rare_draws else set()
 
         board, turn, prefix_winner = game_from_prefix(start_with or [])
@@ -498,7 +811,13 @@ def play_instant(
         while True:
             for _ in range(max_moves):
                 choice = bot_choose("".join(board), turn, bots[turn])
-                turn, winner = apply_move(board, turn, choice, rare_draws=rare_draws)
+                turn, winner = apply_move(
+                    board,
+                    turn,
+                    choice,
+                    rare_draws=rare_draws,
+                    mover_advantage=mover_advantage,
+                )
                 if winner == DRAW:
                     return "".join(board), None
                 if winner is not None:
@@ -541,3 +860,5 @@ def play_instant(
     finally:
         IGNORED_PATTERNS.clear()
         IGNORED_PATTERNS.update(prev_ignored)
+        MOVER_ADVANTAGE = prev_adv
+        RARE_DRAWS = prev_rare

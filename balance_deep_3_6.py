@@ -17,14 +17,13 @@ DRAW_MAX = 0.14
 BALANCE_MAX = 0.07
 WORKERS = os.cpu_count() or 4
 
-# Top 6 unordered pairs from balance_search.csv (corrected engine).
+# Unique-effective representatives from balance_search (corrected engine).
 PAIRS: list[tuple[str, str]] = [
     ("3(4O)-4(3O)", "3(4X)-4(3X)"),
     ("3(4O)-4(3O)", "3(O4)-4(X3)"),
-    ("3(4O)-4(O3)", "3(O4)-4(3X)"),
     ("3(4O)-4(3O)", "3(O4)-4(3X)"),
     ("3(4O)-4(3O)", "3(X4)-4(X3)"),
-    ("3(4O)-4(O3)", "3(X4)-4(3X)"),
+    ("3(4O)-4(3O)", "3(X4)-4(3X)"),
 ]
 
 # (depth_first, depth_second)

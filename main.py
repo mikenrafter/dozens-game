@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Kissytape — local 2-player TUI run game."""
+"""Dozens — local 2-player TUI run game (Kissytape with --kissy)."""
 
 from cli import main
 
