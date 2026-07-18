@@ -6,7 +6,7 @@ import datetime as dt
 import re
 import sys
 from dataclasses import dataclass, field, replace
-from typing import Literal
+from typing import Any, Literal
 
 import puzzle
 import state
@@ -224,6 +224,11 @@ class GameSetup:
     start_with: list[str] = field(default_factory=list)
     resume_board: str | None = None
     import_text: str = ""
+    net_mode: Literal["off", "host", "join"] = "off"
+    net_port: int = 6543
+    net_host_addr: str = ""
+    net_session: Any = None           # NetSession | None — Any to avoid circular import
+    net_remote_seat: int | None = None
 
     def __post_init__(self) -> None:
         if self.puzzle_day is None:
@@ -592,7 +597,12 @@ def _focusable_ids_for(
             ids.append(f"variant{n}")
     else:
         ids.extend(["P1_4", "P1_3", "P2_4", "P2_3"])
-    ids.extend(["p1", "p2", "start", "normal", "rare", "mover", "import"])
+    ids.extend(["p1", "p2", "start", "normal", "rare", "mover", "net_mode"])
+    if setup.net_mode == "host":
+        ids.append("net_port")
+    elif setup.net_mode == "join":
+        ids.append("net_addr")
+    ids.append("import")
     return ids
 
 
@@ -1107,8 +1117,34 @@ def prompt_game_setup(initial: GameSetup | None = None) -> GameSetup | None:
                 ("normal", f"{_radio(normal)} Normal draws"),
                 ("rare", f"{_radio(setup.rare_draws)} Rare draws"),
                 ("mover", f"{_radio(setup.mover_advantage)} Mover advantage"),
-                ("import", _import_display(setup.import_text, import_cursor, False)),
             ]
+            # Network rows
+            _t = theme.get()
+            _restore = _box_inner()
+
+            def _net_opt(label: str, active: bool) -> str:
+                style = BOLD + _rgb_fg(*_t.accent) if active else _rgb_fg(*_t.fg_dim)
+                return style + label + _restore
+
+            _net_row = (
+                "net_mode",
+                "Network   "
+                + _net_opt("off", setup.net_mode == "off")
+                + " / "
+                + _net_opt("host", setup.net_mode == "host")
+                + " / "
+                + _net_opt("join", setup.net_mode == "join"),
+            )
+            match_rows.append(_net_row)
+            if setup.net_mode == "host":
+                match_rows.append(("net_port", f"  Port      {setup.net_port}"))
+            elif setup.net_mode == "join":
+                match_rows.append(
+                    ("net_addr", f"  Host:Port {setup.net_host_addr or '—'}")
+                )
+            match_rows.append(
+                ("import", _import_display(setup.import_text, import_cursor, False))
+            )
 
         focusable_ids = _focusable_ids_for(setup, puzzles=day_puzzles)
         if focus >= len(focusable_ids):
@@ -1145,6 +1181,8 @@ def prompt_game_setup(initial: GameSetup | None = None) -> GameSetup | None:
         can_start = state.is_valid_pair(setup.role_p1, setup.role_p2)
         if setup.puzzle_mode:
             can_start = can_start and setup.puzzle_index is not None
+        if setup.net_mode == "join":
+            can_start = can_start and bool(setup.net_host_addr.strip())
         lines.extend(_setup_help_lines(setup, can_start))
         sys.stdout.write("\r\n".join(" " + ln for ln in lines) + "\r\n")
         sys.stdout.flush()
@@ -1430,6 +1468,36 @@ def prompt_game_setup(initial: GameSetup | None = None) -> GameSetup | None:
         elif rid == "mover" and key in ("left", "right", "space"):
             if not setup.puzzle_mode:
                 setup = replace(setup, mover_advantage=True, rare_draws=False)
+                handled = True
+        elif rid == "net_mode" and key in ("left", "right", "space"):
+            _NET_MODES: tuple[str, ...] = ("off", "host", "join")
+            delta = -1 if key == "left" else 1
+            nxt_mode = _cycle(_NET_MODES, setup.net_mode, delta)
+            setup = replace(setup, net_mode=nxt_mode)  # type: ignore[arg-type]
+            handled = True
+        elif rid == "net_port" and setup.net_mode == "host":
+            if key.isdigit():
+                candidate = int(str(setup.net_port) + key)
+                if 1 <= candidate <= 65535:
+                    setup = replace(setup, net_port=candidate)
+                handled = True
+            elif key == "backspace":
+                port_str = str(setup.net_port)[:-1]
+                setup = replace(setup, net_port=int(port_str) if port_str else 6543)
+                handled = True
+        elif rid == "net_addr" and setup.net_mode == "join":
+            addr = setup.net_host_addr
+            if key == "delete":
+                setup = replace(setup, net_host_addr="")
+                handled = True
+            elif key == "backspace":
+                setup = replace(setup, net_host_addr=addr[:-1])
+                handled = True
+            elif key == "space":
+                setup = replace(setup, net_host_addr=addr + " ")
+                handled = True
+            elif len(key) == 1 and key.isprintable():
+                setup = replace(setup, net_host_addr=addr + key)
                 handled = True
         elif rid == "advanced" and key in ("left", "right", "space"):
             if setup.puzzle_mode:
