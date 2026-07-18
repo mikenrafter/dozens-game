@@ -660,30 +660,21 @@ _NAV_KEYS = _ARROW_KEYS | frozenset({"enter", "quit", "esc", "delete", "backspac
 
 
 def _burst_is_import_paste(burst: list[str], focus_id: str) -> bool:
-    """True when coalesced keys should land in the import field as one paste."""
-    text = _burst_text(burst)
-    if not text:
+    """True when coalesced keys should land in the import field as one paste.
+
+    Import only steals focus for a paste of 5+ alphanumeric characters.
+    Fields that own their own text input (net_addr) are never redirected.
+    """
+    if focus_id in ("net_addr",):
         return False
-    n_text = _text_key_count(burst)
-    if focus_id == "import" and n_text > 1:
+    if focus_id == "import" and _text_key_count(burst) > 1:
         return True
-    if n_text > 5:
-        return True
-    # Save-string / brand paste even when focus is elsewhere.
-    lower = text.lower()
-    if any(ch in text for ch in "[]:,+<>"):
-        return True
-    if lower.startswith(("dozens", "kissytape", "issytape")):
-        return True
-    if len(text) > 8:
-        return True
-    return False
+    alnum_count = sum(1 for k in burst if _is_text_key(k) and k != "space" and k.isalnum())
+    return alnum_count >= 5
 
 
 _PASTE_SETTLE_S = 0.2
 _PASTE_IDLE_S = 0.04
-# First glyphs that often open a save paste (brand / bracket).
-_PASTE_EDGE = frozenset("KkDdIi<[")
 
 
 def _should_paste_settle(burst: list[str], focus_id: str) -> bool:
@@ -696,11 +687,7 @@ def _should_paste_settle(burst: list[str], focus_id: str) -> bool:
     if _burst_is_import_paste(burst, focus_id):
         return True
     text_keys = [k for k in burst if _is_text_key(k)]
-    if len(text_keys) > 1:
-        return True
-    if len(text_keys) == 1 and text_keys[0] in _PASTE_EDGE:
-        return True
-    return False
+    return len(text_keys) > 1
 
 
 def _settle_burst(
@@ -1493,10 +1480,7 @@ def prompt_game_setup(initial: GameSetup | None = None) -> GameSetup | None:
             elif key == "backspace":
                 setup = replace(setup, net_host_addr=addr[:-1])
                 handled = True
-            elif key == "space":
-                setup = replace(setup, net_host_addr=addr + " ")
-                handled = True
-            elif len(key) == 1 and key.isprintable():
+            elif len(key) == 1 and key.isprintable() and key != " ":
                 setup = replace(setup, net_host_addr=addr + key)
                 handled = True
         elif rid == "advanced" and key in ("left", "right", "space"):

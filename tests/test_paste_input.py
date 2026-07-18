@@ -62,7 +62,8 @@ class PasteSettleGateTests(unittest.TestCase):
         self.assertFalse(_should_paste_settle(["K", "left"], "advanced"))
 
     def test_pastable_text_triggers_settle(self) -> None:
-        self.assertTrue(_should_paste_settle(["K"], "advanced"))
+        # Single char no longer debounces — paste needs 2+ chars arriving together.
+        self.assertFalse(_should_paste_settle(["K"], "advanced"))
         self.assertTrue(_should_paste_settle(["K", "i", "s"], "advanced"))
         self.assertTrue(_should_paste_settle(_keys("Dozens [0:0:0+0:1, N]"), "p1"))
 
