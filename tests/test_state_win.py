@@ -14,8 +14,28 @@ class RoleNotationTests(unittest.TestCase):
     def test_variant1_effective_masks(self) -> None:
         a, b = state.VARIANTS[1]
         state.set_seat_roles(a, b)
-        self.assertEqual(state.format_role_goals(a, b), "(4   --Os) (3  X--Os)")
-        self.assertEqual(state.format_role_goals(b, a), "(4   --Xs) (3  O--Xs)")
+        theme.enable_kissy(False)
+        w = theme.get().wild  # ⋅
+        self.assertEqual(
+            state.format_role_goals(a, b),
+            f"(4   {w}{w}Os) (3  X{w}{w}Os)",
+        )
+        self.assertEqual(
+            state.format_role_goals(b, a),
+            f"(4   {w}{w}Xs) (3  O{w}{w}Xs)",
+        )
+
+    def test_kissy_masks_use_hearts(self) -> None:
+        a, b = state.VARIANTS[1]
+        theme.enable_kissy(True)
+        try:
+            w = theme.get().wild  # ♥
+            self.assertEqual(w, "\u2665")
+            text = state.format_role_goals(a, b)
+            self.assertIn(w, text)
+            self.assertNotIn("-", text.replace("3-", "").replace("4-", ""))
+        finally:
+            theme.enable_kissy(False)
 
     def test_sixteen_roles(self) -> None:
         self.assertEqual(len(state.ROLE_GOALS), 16)

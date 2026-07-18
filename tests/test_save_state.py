@@ -160,12 +160,49 @@ class ParseSaveTests(unittest.TestCase):
             mover_advantage=False,
         )
         self.assertTrue(text.startswith("Kissytape "))
+        self.assertTrue(text.rstrip("]").endswith("S") or text.endswith(", S]"))
         parsed = parse_save(text)
         self.assertEqual(parsed.brand, "KISSYTAPE")
         self.assertEqual(parsed.role_p1, "3(4O)-4(3O)")
         self.assertEqual(parsed.role_p2, "3(O4)-4(3X)")
+        self.assertEqual(parsed.mode, "S")
         self.assertIn(parsed.role_p1, state.ROLE_GOALS)
         self.assertIn(parsed.role_p2, state.ROLE_GOALS)
+
+    def test_encode_puzzle_mode_flag(self) -> None:
+        text = encode_save(
+            board="XO",
+            start_with=[],
+            role_p1="3(4O)-4(3O)",
+            role_p2="3(O4)-4(3X)",
+            p1_depth=None,
+            p2_depth=4,
+            puzzle_mode=True,
+            puzzle_index=42,
+            puzzle_tier="hard",
+        )
+        self.assertEqual(text, "Dozens Puzzle [42, hard]")
+        parsed = parse_save(text)
+        self.assertEqual(parsed.mode, "P")
+        self.assertEqual(parsed.puzzle_index, 42)
+        self.assertEqual(parsed.puzzle_tier, "hard")
+
+    def test_legacy_save_without_mode_defaults_to_standard(self) -> None:
+        legacy = "Dozens [0:0:0+0:1, 3(4O)-4(3O), 3(O4)-4(3X), N]"
+        parsed = parse_save(legacy)
+        self.assertEqual(parsed.mode, "S")
+        self.assertEqual(parsed.draw_mode, "neither")
+
+    def test_puzzle_paste_sets_mode_without_resume(self) -> None:
+        theme.enable_kissy(False)
+        setup = default_setup()
+        parsed = parse_save("Kissytape Puzzle [7, medium]")
+        updated = apply_parsed_to_setup(setup, parsed)
+        self.assertEqual(theme.get().title, "KISSYTAPE")
+        self.assertTrue(updated.puzzle_mode)
+        self.assertEqual(updated.puzzle_index, 7)
+        self.assertEqual(updated.puzzle_tier, "medium")
+        self.assertIsNone(updated.resume_board)
 
 
 if __name__ == "__main__":

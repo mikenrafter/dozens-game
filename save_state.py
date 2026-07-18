@@ -47,6 +47,9 @@ class ParsedSave:
     draw_mode: str | None = None  # neither | rare | mover
     brand: str | None = None  # DOZENS | KISSYTAPE
     raw_board_enc: str | None = None
+    mode: str = "S"  # S = standard, P = puzzle
+    puzzle_index: int | None = None
+    puzzle_tier: str | None = None
 
 
 def detect_brand(text: str) -> str | None:
@@ -146,6 +149,20 @@ def decode_compact_board(enc: str) -> tuple[str, list[str]] | None:
     return start + post, template
 
 
+_MODE_RE = re.compile(r"(?<![A-Za-z0-9])([SP])\s*\]\s*$", re.IGNORECASE)
+_PUZZLE_SAVE_RE = re.compile(
+    r"^\s*<?\s*(DOZENS|KISSYTAPE)\s*>?\s+Puzzle\s*\[\s*(\d+)\s*,\s*"
+    r"(hard|medium|easy|\d+)\s*\]\s*$",
+    re.IGNORECASE,
+)
+
+
+def encode_puzzle_save(*, catalog_index: int, tier: str) -> str:
+    """State-bar line for puzzle mode: ``Dozens Puzzle [<index>, <difficulty>]``."""
+    brand = "Kissytape" if theme.get().title == "KISSYTAPE" else "Dozens"
+    return f"{brand} Puzzle [{int(catalog_index)}, {tier}]"
+
+
 def encode_save(
     *,
     board: str,
@@ -156,8 +173,14 @@ def encode_save(
     p2_depth: int | None,
     rare_draws: bool = False,
     mover_advantage: bool = False,
+    puzzle_mode: bool = False,
+    puzzle_index: int | None = None,
+    puzzle_tier: str | None = None,
 ) -> str:
     brand = "Kissytape" if theme.get().title == "KISSYTAPE" else "Dozens"
+    if puzzle_mode and puzzle_index is not None and puzzle_tier is not None:
+        return encode_puzzle_save(catalog_index=puzzle_index, tier=puzzle_tier)
+
     enc = encode_board(board, start_with)
 
     def seat(role: str, depth: int | None) -> str:
@@ -167,9 +190,10 @@ def encode_save(
         rare_draws=rare_draws, mover_advantage=mover_advantage
     )
     draw_ch = {"neither": "N", "rare": "R", "mover": "M"}[draw]
+    mode_ch = "P" if puzzle_mode else "S"
     return (
         f"{brand} [{enc}, {seat(role_p1, p1_depth)}, "
-        f"{seat(role_p2, p2_depth)}, {draw_ch}]"
+        f"{seat(role_p2, p2_depth)}, {draw_ch}, {mode_ch}]"
     )
 
 
@@ -182,6 +206,19 @@ def parse_save(text: str) -> ParsedSave:
     cleaned = text.strip()
     result.brand = detect_brand(cleaned)
 
+    puzzle_m = _PUZZLE_SAVE_RE.match(cleaned)
+    if puzzle_m:
+        name = puzzle_m.group(1).upper()
+        result.brand = "KISSYTAPE" if name == "KISSYTAPE" else "DOZENS"
+        result.mode = "P"
+        result.puzzle_index = int(puzzle_m.group(2))
+        tier_tok = puzzle_m.group(3).lower()
+        if tier_tok in ("hard", "medium", "easy"):
+            result.puzzle_tier = tier_tok
+        else:
+            result.puzzle_tier = None  # numeric difficulty score — index is enough
+        return result
+
     cm = _COMPACT_BOARD_RE.search(cleaned)
     if cm:
         enc = cm.group(0)
@@ -190,7 +227,15 @@ def parse_save(text: str) -> ParsedSave:
             result.board, result.start_with = decoded
             result.raw_board_enc = enc
 
-    draw_matches = list(_DRAW_RE.finditer(cleaned))
+    mode_m = _MODE_RE.search(cleaned)
+    if mode_m:
+        result.mode = mode_m.group(1).upper()
+        cleaned_for_draw = cleaned[: mode_m.start(1)] + cleaned[mode_m.end(1) :]
+    else:
+        result.mode = "S"
+        cleaned_for_draw = cleaned
+
+    draw_matches = list(_DRAW_RE.finditer(cleaned_for_draw))
     if draw_matches:
         ch = draw_matches[-1].group(1).upper()
         result.draw_mode = {"R": "rare", "M": "mover", "N": "neither"}[ch]
@@ -249,6 +294,18 @@ def apply_parsed_to_setup(setup: Any, parsed: ParsedSave) -> Any:
         theme.enable_kissy(parsed.brand == "KISSYTAPE")
 
     kwargs: dict[str, Any] = {}
+    if parsed.puzzle_index is not None:
+        kwargs["puzzle_mode"] = True
+        kwargs["puzzle_index"] = parsed.puzzle_index
+        kwargs["advanced"] = False
+        if parsed.puzzle_tier is not None:
+            kwargs["puzzle_tier"] = parsed.puzzle_tier
+            kwargs["puzzle_filter_tier"] = parsed.puzzle_tier
+        kwargs["puzzle_index_input"] = str(parsed.puzzle_index)
+        # Paste places the user in puzzle mode without starting play.
+        kwargs["resume_board"] = None
+        return replace(setup, **kwargs)
+
     if parsed.role_p1 is not None:
         kwargs["role_p1"] = parsed.role_p1
         kwargs["advanced"] = True

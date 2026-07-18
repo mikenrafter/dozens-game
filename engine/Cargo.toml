@@ -1,0 +1,12 @@
+[package]
+name = "kissytape_engine"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "kissytape_engine"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pyo3 = { version = "0.27", features = ["extension-module"] }
+

@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Full-day puzzle probe for a fixed seed."""
+
+from __future__ import annotations
+
+import datetime as dt
+import time
+from pathlib import Path
+
+import puzzle
+import puzzle_explore
+
+DAY = dt.date(2026, 7, 16)
+CSV = Path(__file__).resolve().parent / "probe_day_explore.csv"
+
+
+def main() -> None:
+    if CSV.exists():
+        CSV.unlink()
+    t0 = time.time()
+
+    def progress(msg: str) -> None:
+        print(f"[{time.time() - t0:7.1f}s] {msg}", flush=True)
+
+    puzzles: list[puzzle.PuzzleSpec] = []
+    for variant, tier in puzzle.plan_day_tiers(DAY):
+        p = puzzle_explore.explore_slot(
+            DAY,
+            variant,
+            tier,
+            csv_path=CSV,
+            progress=progress,
+            batch_size=10,
+        )
+        puzzles.append(p)
+        progress(
+            f"SLOT OK variant{variant} {tier} diff={p.difficulty} "
+            f"goal={p.goal} len={p.min_length}-{p.max_length} "
+            f"start={''.join(p.starts_with)}"
+        )
+
+    puzzles.sort(key=lambda p: p.variant)
+    elapsed = time.time() - t0
+    lines = sum(1 for _ in CSV.open()) - 1
+    print("---")
+    for p in puzzles:
+        print(p.to_dict())
+    print(f"elapsed_s={elapsed:.1f} paths_written={lines}")
+    print(
+        "tiers:",
+        {t: sum(1 for p in puzzles if p.tier == t) for t in ("hard", "medium", "easy")},
+    )
+
+
+if __name__ == "__main__":
+    main()

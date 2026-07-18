@@ -308,7 +308,7 @@ def pair_advantage_all_modes(
     return " | ".join(parts)
 
 
-_MASK_WILD = "-"  # free cell in effective (opponent-aware) role notation
+_MASK_WILD = "-"  # ASCII fallback for signatures / comparisons (display uses ⋅/♥)
 _BIT_STONE = ("O", "X")
 
 
@@ -502,6 +502,50 @@ ALL_RANKED_PAIRS: list[tuple[str, str]] = list(
     ).values()
 )
 
+
+def _build_exploration_variants(n: int = 20) -> dict[int, tuple[str, str]]:
+    """Distinct effective matchups for puzzle exploration.
+
+    Only non-overlapping role pairs (`is_valid_pair`). Starts with cascade-ranked
+    (balanced) pairs, then fills with the remaining less-balanced effective keys
+    up to `n` slots.
+    """
+    from itertools import combinations
+
+    seen_eff: set[tuple[tuple[str, str], tuple[str, str]]] = set()
+    all_pairs: list[tuple[str, str]] = []
+    for a, b in combinations(sorted(ROLE_GOALS), 2):
+        if not is_valid_pair(a, b):
+            continue
+        key = effective_pair_key(a, b)
+        if key in seen_eff:
+            continue
+        seen_eff.add(key)
+        all_pairs.append((a, b))
+
+    ranked = [
+        pair
+        for _, pair in _rank_pair_stats(_CASCADE_FINAL_STATS)
+        if is_valid_pair(*pair)
+    ]
+    ranked_keys = {effective_pair_key(*p) for p in ranked}
+    tail = [p for p in all_pairs if effective_pair_key(*p) not in ranked_keys]
+    ordered = ranked + tail
+    return {i + 1: ordered[i] for i in range(min(n, len(ordered)))}
+
+
+# Puzzle exploration index: non-overlapping effective matchups only.
+EXPLORATION_VARIANTS: dict[int, tuple[str, str]] = _build_exploration_variants(20)
+
+
+def variant_roles(variant: int) -> tuple[str, str]:
+    """Role pair for variant index (exploration table, then curated VARIANTS)."""
+    if variant in EXPLORATION_VARIANTS:
+        return EXPLORATION_VARIANTS[variant]
+    if variant in VARIANTS:
+        return VARIANTS[variant]
+    raise KeyError(f"unknown variant index {variant}")
+
 # Default seats = best-balanced pair (variant 1).
 DEFAULT_ORDER: tuple[str, str] = VARIANTS[1]
 
@@ -546,14 +590,17 @@ def format_goal(
 ) -> str:
     """Fixed 10-char cell including parens.
 
-    With `other_goals`, free cells use `-` and fixed letters reflect the
-    uncontested family (e.g. variant 1 P1 len4 → `(3  X--Os)`).
-    Without an opponent, uses theme wilds and the classic start/end padding:
+    Free cells use the theme wild (⋅ golf / ♥ kissy). With `other_goals`,
+    fixed letters reflect the uncontested family (e.g. variant 1 P1 len4 →
+    `(3  X⋅⋅Os)`). Without an opponent, classic start/end padding:
       (3  ⋅⋅⋅@s) / (3 @⋅⋅⋅ s) / (4   ⋅⋅@s) / (4  @⋅⋅ s)
     """
     n = NEED[length]
+    fill = wild if wild is not None else _active_wild()
     if other_goals is not None:
-        mask = effective_goal_mask(length, anchor, side, other_goals)
+        mask = effective_goal_mask(
+            length, anchor, side, other_goals, wild=fill
+        )
         # Inner width 8: "{n}{spaces}{mask}s"
         spaces = 6 - len(mask)
         if spaces < 0:
@@ -564,7 +611,6 @@ def format_goal(
             raise RuntimeError(f"goal cell width {len(cell)} != 10: {cell!r}")
         return cell
 
-    fill = wild if wild is not None else _active_wild()
     dots = fill * (length - 1)
     if side == "start":
         if length == 4:
@@ -588,7 +634,7 @@ def format_role_goals(
     *,
     wild: str | None = None,
 ) -> str:
-    """e.g. variant 1 vs partner → '(4   --Os) (3  X--Os)'."""
+    """e.g. variant 1 vs partner → '(4   ⋅⋅Os) (3  X⋅⋅Os)'."""
     len4, len3 = ROLE_GOALS[role]
     other = ROLE_GOALS[other_role] if other_role is not None else None
     # Length-3 goal (need 4) first, then length-4 goal (need 3).

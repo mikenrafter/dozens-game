@@ -10,6 +10,8 @@ import termios
 import threading
 import time
 import tty
+from dataclasses import dataclass
+from typing import Literal
 
 import state
 import theme
@@ -37,6 +39,19 @@ TAPE_EXPAND_MARGIN = 5  # expand when display reaches slots − this
 CONTROLS_WIDTH = 24  # "[x] (smooch) [*] ..." reserve (fits golf + kissy tags)
 MIN_TERMINAL_COLS = TAPE_BASE + TAPE_GAP + CONTROLS_WIDTH + 4
 
+# Puzzle finish-zone checkerboard and survive marker (~30% softened toward mid-gray).
+def _soften_finish_rgb(
+    rgb: tuple[int, int, int], *, amount: float = 0.3, mid: int = 128
+) -> tuple[int, int, int]:
+    """Pull finish-zone colors toward mid-gray (dimmer / less stark)."""
+    return tuple(int(round(c + (mid - c) * amount)) for c in rgb)
+
+
+CHECKER_BLACK = _soften_finish_rgb((18, 18, 18))
+CHECKER_WHITE = _soften_finish_rgb((236, 236, 236))
+SURVIVE_GRAY = _soften_finish_rgb((118, 118, 118))
+SURVIVE_WHITE = _soften_finish_rgb((220, 220, 220))
+
 RESET = "\033[0m"
 DIM = "\033[2m"
 BOLD = "\033[1m"
@@ -59,6 +74,114 @@ _HEART_ART = (
 )
 _HEART_ART_COUNT = 3
 _HEART_ART_GAP = " "
+
+
+@dataclass(frozen=True)
+class FinishZone:
+    """Puzzle length window painted onto the tape.
+
+    ``lo``/``hi`` are inclusive 0-based column indices (stone slots).
+    ``checker``: b/w on ``seat``'s panel only. ``survive``: gray/white, one col.
+    """
+
+    lo: int
+    hi: int
+    style: Literal["checker", "survive"]
+    seat: int | None = None
+
+
+def puzzle_finish_zone(
+    *,
+    goal: str,
+    min_length: int,
+    max_length: int,
+    human_seat: int,
+) -> FinishZone:
+    """Map puzzle goal + length window to a tape finish zone.
+
+    Win: checker on the human seat. Lose: checker on the opponent (bot) seat —
+    the seat that must win inside the window. Survive: one gray/white column
+    at ``min_length``.
+    """
+    if goal == "draw":
+        col = max(0, min_length - 1)
+        return FinishZone(lo=col, hi=col, style="survive", seat=None)
+    seat = human_seat if goal == "win" else state.other(human_seat)
+    lo = max(0, min_length - 1)
+    hi = max(lo, max_length - 1)
+    return FinishZone(lo=lo, hi=hi, style="checker", seat=seat)
+
+
+@dataclass(frozen=True)
+class PuzzleStatusCtx:
+    """Puzzle context needed to render a puzzle-aware end-of-game status."""
+
+    goal: str
+    human_seat: int
+    length: int
+    min_length: int
+    max_length: int
+
+
+def puzzle_result_text(
+    *,
+    goal: str,
+    human_seat: int,
+    winner: int | None,
+    length: int,
+    min_length: int,
+    max_length: int,
+) -> str:
+    """Puzzle-aware end-of-game headline (win / lose / survive-draw goals)."""
+    import puzzle as puzzle_mod
+
+    solved = puzzle_mod.is_puzzle_solved(
+        goal=goal,
+        human_seat=human_seat,
+        winner=winner,
+        length=length,
+        min_length=min_length,
+        max_length=max_length,
+    )
+    if goal == "draw":
+        return (
+            "Puzzle solved — survived to the goal length!"
+            if solved
+            else "Puzzle failed — did not survive to the goal length."
+        )
+    if goal == "win":
+        return (
+            "Puzzle solved — you won!"
+            if solved
+            else "Puzzle failed — you did not win in the goal window."
+        )
+    # lose
+    return (
+        "Puzzle solved — you lost as required!"
+        if solved
+        else "Puzzle failed — you did not lose in the goal window."
+    )
+
+
+def finish_zone_bg(
+    col: int,
+    row: int,
+    zone: FinishZone | None,
+    panel_player: int,
+) -> tuple[int, int, int] | None:
+    """Background for a tape cell inside the finish zone, else None."""
+    if zone is None or col < zone.lo or col > zone.hi:
+        return None
+    light = (col + row) % 2 == 0
+    if zone.style == "survive":
+        return SURVIVE_WHITE if light else SURVIVE_GRAY
+    if zone.seat is not None and panel_player != zone.seat:
+        return None
+    return CHECKER_WHITE if light else CHECKER_BLACK
+
+
+def _contrast_fg(bg: tuple[int, int, int]) -> tuple[int, int, int]:
+    return (245, 245, 245) if sum(bg) / 3 < 140 else (22, 22, 22)
 
 
 def _rgb_fg(r: int, g: int, b: int) -> str:
@@ -143,35 +266,57 @@ def _format_stone(
     *,
     dim: bool = False,
     prefix_len: int = 0,
+    finish_bg: tuple[int, int, int] | None = None,
 ) -> str:
     t = theme.get()
-    bg = _stone_bg_rgb(index, prefix_len)
-    if run_ri is not None:
-        tint = t.run_rgb[run_ri % len(t.run_rgb)]
-        bg = _blend(bg, tint, RUN_TINT)
-        fg = _run_fg_rgb(run_ri)
-    elif dim:
-        fg = tuple(int(c * 0.58) for c in t.stone_fg)  # type: ignore[assignment]
+    if finish_bg is not None:
+        bg = finish_bg
+        fg = _contrast_fg(bg)
+        if run_ri is not None:
+            tint = t.run_rgb[run_ri % len(t.run_rgb)]
+            bg = _blend(bg, tint, RUN_TINT * 0.5)
+            fg = _run_fg_rgb(run_ri)
     else:
-        fg = t.stone_fg
+        bg = _stone_bg_rgb(index, prefix_len)
+        if run_ri is not None:
+            tint = t.run_rgb[run_ri % len(t.run_rgb)]
+            bg = _blend(bg, tint, RUN_TINT)
+            fg = _run_fg_rgb(run_ri)
+        elif dim:
+            fg = tuple(int(c * 0.58) for c in t.stone_fg)  # type: ignore[assignment]
+        else:
+            fg = t.stone_fg
     style = _rgb_bg(*bg) + _rgb_fg(*fg)
     if not dim and ch.upper() in state.SYMBOLS:
         style = BOLD + style
     return style + ch
 
 
-def _format_empty_slot(index: int, prefix_len: int = 0) -> str:
+def _format_empty_slot(
+    index: int,
+    prefix_len: int = 0,
+    *,
+    finish_bg: tuple[int, int, int] | None = None,
+) -> str:
     t = theme.get()
+    if finish_bg is not None:
+        bg = finish_bg
+        fg = _contrast_fg(bg)
+        return _rgb_bg(*bg) + _rgb_fg(*fg) + " "
     bg = _stone_bg_rgb(index, prefix_len)
     fg = tuple(int(c * 0.32) for c in t.stone_fg)  # type: ignore[assignment]
     return _rgb_bg(*bg) + _rgb_fg(*fg) + " "
 
 
-
-def tape_slots_for(display_len: int) -> int:
+def tape_slots_for(
+    display_len: int, *, zone_hi: int | None = None
+) -> int:
     """Minimum tape width; grows by 5 once display fills within 5 of the edge."""
+    need = display_len
+    if zone_hi is not None:
+        need = max(need, zone_hi + 1)
     slots = TAPE_BASE
-    while display_len >= slots - TAPE_EXPAND_MARGIN:
+    while need >= slots - TAPE_EXPAND_MARGIN:
         slots += TAPE_EXPAND_STEP
     return slots
 
@@ -201,10 +346,15 @@ def paint_tape(
     spans: list[tuple[int, int]],
     tape_slots: int,
     prefix_len: int = 0,
+    *,
+    finish_zone: FinishZone | None = None,
+    tape_row: int = 0,
+    panel_player: int = state.P1,
 ) -> str:
     """Fixed-width tape with per-mover stripes and light run tinting.
 
     Columns in ``[0, prefix_len)`` use gray fairway (start-with / unowned).
+    Puzzle finish zones override fairway with checkerboard / survive markers.
     """
     run_at = [-1] * len(display)
     for ri, (a, b) in enumerate(sorted(spans)):
@@ -213,6 +363,7 @@ def paint_tape(
 
     parts: list[str] = []
     for i in range(tape_slots):
+        zone_bg = finish_zone_bg(i, tape_row, finish_zone, panel_player)
         if i < len(display) and display[i] != " ":
             ch = display[i]
             parts.append(
@@ -222,10 +373,13 @@ def paint_tape(
                     run_at[i] if run_at[i] >= 0 else None,
                     dim=ch.islower(),
                     prefix_len=prefix_len,
+                    finish_bg=zone_bg,
                 )
             )
         else:
-            parts.append(_format_empty_slot(i, prefix_len))
+            parts.append(
+                _format_empty_slot(i, prefix_len, finish_bg=zone_bg)
+            )
     return "".join(parts)
 
 
@@ -234,9 +388,21 @@ def paint(
     spans: list[tuple[int, int]],
     tape_slots: int,
     prefix_len: int = 0,
+    *,
+    finish_zone: FinishZone | None = None,
+    tape_row: int = 0,
+    panel_player: int = state.P1,
 ) -> str:
     """Tape for the current board only (no lookahead), fixed width."""
-    return paint_tape(board, spans, tape_slots, prefix_len=prefix_len)
+    return paint_tape(
+        board,
+        spans,
+        tape_slots,
+        prefix_len=prefix_len,
+        finish_zone=finish_zone,
+        tape_row=tape_row,
+        panel_player=panel_player,
+    )
 
 
 def _decode_key(ch: str) -> str:
@@ -568,6 +734,9 @@ def format_row(
     inner_width: int,
     bot_dots: str = "",
     prefix_len: int = 0,
+    *,
+    finish_zone: FinishZone | None = None,
+    tape_row: int = 0,
 ) -> str:
     # Pattern highlight: this seat's own next ghost (parity).
     future = lookahead_future(board, player, symbol)
@@ -579,7 +748,15 @@ def format_row(
     spans = occurrences(future, chosen_pattern) if chosen_pattern else best_spans
     display = lookahead_display(board, player, symbol)
     stripe_w = stripe_width_for(tape_slots)
-    seq = paint_tape(display, spans, stripe_w, prefix_len=prefix_len)
+    seq = paint_tape(
+        display,
+        spans,
+        stripe_w,
+        prefix_len=prefix_len,
+        finish_zone=finish_zone,
+        tape_row=tape_row,
+        panel_player=player,
+    )
 
     mark = f"[{symbol.lower()}]"
     result_tag = current_result_tag(board, symbol, player, turn)
@@ -599,11 +776,25 @@ def format_row(
 
 
 def format_spacer_row(
-    tape_slots: int, inner_width: int, player: int, prefix_len: int = 0
+    tape_slots: int,
+    inner_width: int,
+    player: int,
+    prefix_len: int = 0,
+    *,
+    finish_zone: FinishZone | None = None,
+    tape_row: int = 2,
 ) -> str:
     """Fairway stripe row between sequence rows and census (no controls)."""
     stripe_w = stripe_width_for(tape_slots)
-    seq = paint_tape("", [], stripe_w, prefix_len=prefix_len)
+    seq = paint_tape(
+        "",
+        [],
+        stripe_w,
+        prefix_len=prefix_len,
+        finish_zone=finish_zone,
+        tape_row=tape_row,
+        panel_player=player,
+    )
     line = seq + _box_fill(1, player)
     return _finish_box_line(line, inner_width, player)
 
@@ -780,6 +971,8 @@ def status_line(
     winner: int | None,
     bots: dict[int, int],
     thinking: bool,
+    *,
+    puzzle_ctx: PuzzleStatusCtx | None = None,
 ) -> str:
     t = theme.get()
     # Status sits on the default terminal bg; restore BOLD after depth hearts
@@ -789,6 +982,16 @@ def status_line(
         if thinking:
             return BOLD + f"{who} thinking" + RESET
         return BOLD + f"{who}'s turn" + RESET
+    if puzzle_ctx is not None:
+        text = puzzle_result_text(
+            goal=puzzle_ctx.goal,
+            human_seat=puzzle_ctx.human_seat,
+            winner=winner,
+            length=puzzle_ctx.length,
+            min_length=puzzle_ctx.min_length,
+            max_length=puzzle_ctx.max_length,
+        )
+        return BOLD + text + RESET
     if winner == state.DRAW:
         p1 = seat_short_name(state.P1, bots, restore=BOLD)
         p2 = seat_short_name(state.P2, bots, restore=BOLD)
@@ -816,9 +1019,10 @@ def control_lines(
     bot_vbot: bool = False,
     fast_forward: bool = False,
     reviewing: bool = False,
+    puzzle_ctx: PuzzleStatusCtx | None = None,
 ) -> list[str]:
     t = theme.get()
-    status = status_line(turn, winner, bots, thinking)
+    status = status_line(turn, winner, bots, thinking, puzzle_ctx=puzzle_ctx)
     human_vs_bot = human is not None and len(bots) == 1
 
     if winner is not None or reviewing:
@@ -879,6 +1083,8 @@ def section_inner_width(
     player: int,
     bots: dict[int, int],
     human: int | None,
+    *,
+    finish_zone: FinishZone | None = None,
 ) -> tuple[int, int]:
     """Return (tape_slots, inner_width) for one player panel."""
     # Ghost may sit one column past the append point (off-turn seat).
@@ -886,7 +1092,8 @@ def section_inner_width(
         ghost_slot(len(board), state.P1),
         ghost_slot(len(board), state.P2),
     ) + 1
-    tape_slots = tape_slots_for(display_len)
+    zone_hi = finish_zone.hi if finish_zone is not None else None
+    tape_slots = tape_slots_for(display_len, zone_hi=zone_hi)
     row_w = ctrl_col_for(tape_slots) + CONTROLS_WIDTH
     header_w = visible_width(
         f"{seat_short_name(player, bots)} : {label_summaries(player)[0]} {label_summaries(player)[1]}"
@@ -958,6 +1165,8 @@ def render(
     bot_vbot: bool = False,
     fast_forward: bool = False,
     reviewing: bool = False,
+    finish_zone: FinishZone | None = None,
+    puzzle_ctx: PuzzleStatusCtx | None = None,
 ) -> str:
     thinking = bool(bot_dots)
     lines: list[str] = []
@@ -974,7 +1183,9 @@ def render(
                 picked = selected_pattern(entries, view_index)
                 if picked is not None:
                     highlighted.add(picked)
-        tape_slots, inner_width = section_inner_width(board, player, bots, human)
+        tape_slots, inner_width = section_inner_width(
+            board, player, bots, human, finish_zone=finish_zone
+        )
         section_lines = [format_player_header(player, bots, inner_width, human)]
         active = (
             winner is None
@@ -1001,10 +1212,19 @@ def render(
                     inner_width=inner_width,
                     bot_dots=dots,
                     prefix_len=prefix_len,
+                    finish_zone=finish_zone,
+                    tape_row=row_n,
                 )
             )
         section_lines.append(
-            format_spacer_row(tape_slots, inner_width, player, prefix_len=prefix_len)
+            format_spacer_row(
+                tape_slots,
+                inner_width,
+                player,
+                prefix_len=prefix_len,
+                finish_zone=finish_zone,
+                tape_row=2,
+            )
         )
         section_lines.extend(
             format_player_census(
@@ -1028,6 +1248,7 @@ def render(
             bot_vbot=bot_vbot,
             fast_forward=fast_forward,
             reviewing=reviewing or winner is not None,
+            puzzle_ctx=puzzle_ctx,
         )
     )
 
@@ -1051,6 +1272,7 @@ def run_bot_turn(
     fast_forward: bool = False,
     view_box: list[int] | None = None,
     ff_box: list[bool] | None = None,
+    finish_zone: FinishZone | None = None,
 ) -> tuple[int, int | None, int] | None:
     """Apply one bot move (optionally animated). None if the user quit."""
     depth = bots[turn]
@@ -1076,6 +1298,7 @@ def run_bot_turn(
                 save_header=save_header,
                 bot_vbot=bot_vbot,
                 fast_forward=ff_box[0],
+                finish_zone=finish_zone,
             )
         )
         sys.stdout.flush()
@@ -1202,6 +1425,22 @@ def play(
             rare_draws = setup.rare_draws
             mover_advantage = setup.mover_advantage
             bot_vbot = human is None and len(bots) == 2
+            finish_zone: FinishZone | None = None
+            if (
+                setup.puzzle_mode
+                and setup.puzzle_goal is not None
+                and setup.puzzle_min_length is not None
+                and setup.puzzle_max_length is not None
+            ):
+                human_seat = (
+                    state.P1 if setup.p1_depth is None else state.P2
+                )
+                finish_zone = puzzle_finish_zone(
+                    goal=setup.puzzle_goal,
+                    min_length=setup.puzzle_min_length,
+                    max_length=setup.puzzle_max_length,
+                    human_seat=human_seat,
+                )
 
             prev_adv = state.MOVER_ADVANTAGE
             prev_rare = state.RARE_DRAWS
@@ -1234,6 +1473,55 @@ def play(
                         p2_depth=setup.p2_depth,
                         rare_draws=rare_draws,
                         mover_advantage=mover_advantage,
+                        puzzle_mode=setup.puzzle_mode,
+                        puzzle_index=setup.puzzle_index,
+                        puzzle_tier=setup.puzzle_tier,
+                    )
+
+                def maybe_complete_puzzle() -> bool:
+                    """Mark cache solved when the puzzle goal is met in-window.
+
+                    Returns True when the current position satisfies the goal
+                    (including draw-as-survive-to-min while still ongoing).
+                    """
+                    assert setup is not None
+                    if not setup.puzzle_mode:
+                        return False
+                    if (
+                        setup.puzzle_goal is None
+                        or setup.puzzle_min_length is None
+                        or setup.puzzle_max_length is None
+                        or setup.puzzle_index is None
+                        or setup.puzzle_day is None
+                    ):
+                        return False
+                    human_seat = (
+                        state.P1 if setup.p1_depth is None else state.P2
+                    )
+                    import puzzle as puzzle_mod
+                    import puzzles_cache
+
+                    if puzzle_mod.is_puzzle_solved(
+                        goal=setup.puzzle_goal,
+                        human_seat=human_seat,
+                        winner=winner,
+                        length=len(full_tape),
+                        min_length=setup.puzzle_min_length,
+                        max_length=setup.puzzle_max_length,
+                    ):
+                        puzzles_cache.mark_solved(
+                            setup.puzzle_day, setup.puzzle_index
+                        )
+                        return True
+                    return False
+
+                def puzzle_over_length() -> bool:
+                    assert setup is not None
+                    return (
+                        setup.puzzle_mode
+                        and setup.puzzle_max_length is not None
+                        and len(board) > setup.puzzle_max_length
+                        and winner is None
                     )
 
                 def display_board() -> str:
@@ -1245,6 +1533,26 @@ def play(
                     nonlocal full_tape, tape_pos
                     full_tape = "".join(board)
                     tape_pos = len(full_tape)
+
+                def puzzle_status_ctx(board_s: str) -> PuzzleStatusCtx | None:
+                    assert setup is not None
+                    if (
+                        not setup.puzzle_mode
+                        or setup.puzzle_goal is None
+                        or setup.puzzle_min_length is None
+                        or setup.puzzle_max_length is None
+                    ):
+                        return None
+                    human_seat = (
+                        state.P1 if setup.p1_depth is None else state.P2
+                    )
+                    return PuzzleStatusCtx(
+                        goal=setup.puzzle_goal,
+                        human_seat=human_seat,
+                        length=len(board_s),
+                        min_length=setup.puzzle_min_length,
+                        max_length=setup.puzzle_max_length,
+                    )
 
                 def redraw() -> None:
                     board_s = display_board()
@@ -1267,15 +1575,40 @@ def play(
                             bot_vbot=bot_vbot,
                             fast_forward=ff_box[0],
                             reviewing=winner is not None,
+                            finish_zone=finish_zone,
+                            puzzle_ctx=puzzle_status_ctx(board_s),
                         )
                     )
                     sys.stdout.flush()
+
+                def sync_puzzle_bot_depth() -> None:
+                    """Switch opponent depth at mid/end boundary during puzzles."""
+                    assert setup is not None
+                    if (
+                        not setup.puzzle_mode
+                        or setup.puzzle_bot_depth_mid is None
+                        or setup.puzzle_bot_depth_end is None
+                        or setup.puzzle_mid_end is None
+                    ):
+                        return
+                    import puzzle as puzzle_mod
+
+                    depth = puzzle_mod.puzzle_bot_depth_at(
+                        len(board),
+                        mid_end=setup.puzzle_mid_end,
+                        bot_depth_mid=setup.puzzle_bot_depth_mid,
+                        bot_depth_end=setup.puzzle_bot_depth_end,
+                    )
+                    bot_seat = state.P2 if setup.p1_depth is None else state.P1
+                    if bot_seat in bots:
+                        bots[bot_seat] = depth
 
                 while True:
                     save_header = make_header()
                     view_index = view_box[0]
                     fast_forward = ff_box[0]
                     if winner is None and turn in bots:
+                        sync_puzzle_bot_depth()
                         result = run_bot_turn(
                             board,
                             turn,
@@ -1292,14 +1625,25 @@ def play(
                             fast_forward=fast_forward,
                             view_box=view_box,
                             ff_box=ff_box,
+                            finish_zone=finish_zone,
                         )
                         if result is None:
                             return
                         turn, winner, _ = result
                         sync_full_tape()
                         choice = 0
+                        if maybe_complete_puzzle():
+                            ended_at = time.monotonic()
+                            if winner is None:
+                                winner = state.DRAW
+                            continue
                         if winner is not None:
                             ended_at = time.monotonic()
+                            continue
+                        if puzzle_over_length():
+                            # Past the puzzle window without a terminal — fail.
+                            ended_at = time.monotonic()
+                            winner = state.DRAW
                             continue
                         if bot_vbot:
                             delay = (
@@ -1381,8 +1725,15 @@ def play(
                         )
                         sync_full_tape()
                         choice = 0
-                        if winner is not None:
+                        if maybe_complete_puzzle():
                             ended_at = time.monotonic()
+                            if winner is None:
+                                winner = state.DRAW
+                        elif winner is not None:
+                            ended_at = time.monotonic()
+                        elif puzzle_over_length():
+                            ended_at = time.monotonic()
+                            winner = state.DRAW
             finally:
                 state.MOVER_ADVANTAGE = prev_adv
                 state.RARE_DRAWS = prev_rare

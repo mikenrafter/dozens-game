@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import re
 import sys
 from dataclasses import dataclass, field, replace
+from typing import Literal
 
+import puzzle
 import state
 import theme
+import ui
 
 BOLD = "\033[1m"
 RESET = "\033[0m"
@@ -95,8 +99,11 @@ def _import_field_style() -> str:
     return _rgb_bg(*bg) + _rgb_fg(*t.fg) + BOLD
 
 
-def _menu_width() -> int:
+def _menu_width(*, puzzle_mode: bool = False) -> int:
     """Shared outer width for title / roles / match boxes."""
+    if puzzle_mode:
+        # Compact puzzle title does not need the full ASCII wordmark width.
+        return 74
     art = _TITLE_ART[theme.get().title]
     art_w = max(len(line) for line in art) + 4  # padding inside box
     return max(74, art_w + 2)  # +2 for box borders
@@ -141,10 +148,19 @@ def _box(
     return lines
 
 
-def _title_box(width: int) -> list[str]:
-    """Wordmark in an untitled box; every cell is fairway-striped."""
+def _title_box(width: int, *, puzzle_mode: bool = False) -> list[str]:
+    """Wordmark in an untitled box; every cell is fairway-striped.
+
+    In puzzle mode the tall ASCII art collapses to a one-line
+    ``DOZENS PUZZLE`` / ``KISSYTAPE PUZZLE`` label (no tagline).
+    """
     t = theme.get()
-    art_lines = _TITLE_ART[t.title]
+    if puzzle_mode:
+        art_lines = [f"{t.title} PUZZLE"]
+        show_tagline = False
+    else:
+        art_lines = _TITLE_ART[t.title]
+        show_tagline = True
     inner_w = width - 2
     warm = _blend(t.fg, t.accent, 0.35)
 
@@ -171,7 +187,8 @@ def _title_box(width: int) -> list[str]:
     lines = [border_row("┌", "─", "┐")]
     for art in art_lines:
         lines.append(content_row("  " + art))
-    lines.append(content_row("  " + t.tagline, dim=True))
+    if show_tagline:
+        lines.append(content_row("  " + t.tagline, dim=True))
     lines.append(border_row("└", "─", "┘"))
     return lines
 
@@ -185,12 +202,32 @@ class GameSetup:
     rare_draws: bool = False
     mover_advantage: bool = False
     advanced: bool = False
+    puzzle_mode: bool = False
+    puzzle_view: Literal["dailies", "browse"] = "dailies"
+    puzzle_day: dt.date | None = None
+    puzzle_goal: str | None = None
+    puzzle_min_length: int | None = None
+    puzzle_max_length: int | None = None
+    puzzle_variant: int | None = None
+    puzzle_bot_depth_mid: int | None = None
+    puzzle_bot_depth_end: int | None = None
+    puzzle_mid_end: int | None = None
+    puzzle_index: int | None = None
+    puzzle_tier: str | None = None
+    puzzle_skip_solved: bool = False
+    puzzle_filter_tier: str | None = None  # None = all
+    puzzle_filter_variant: int | None = None
+    puzzle_filter_goal: str | None = None  # win | lose | draw
+    puzzle_browse_offset: int = 0
+    puzzle_index_input: str = ""
     variant: int = 1
     start_with: list[str] = field(default_factory=list)
     resume_board: str | None = None
     import_text: str = ""
 
     def __post_init__(self) -> None:
+        if self.puzzle_day is None:
+            self.puzzle_day = dt.date.today()
         if not self.role_p1 or not self.role_p2:
             a, b = state.VARIANTS.get(self.variant, state.DEFAULT_ORDER)
             self.role_p1, self.role_p2 = a, b
@@ -305,6 +342,258 @@ def _nudge_role_field(role: str, field: str, delta: int) -> str:
 def _apply_variant(setup: GameSetup, n: int) -> GameSetup:
     a, b = state.VARIANTS[n]
     return replace(setup, variant=n, advanced=False, role_p1=a, role_p2=b)
+
+
+def _should_ignore_paste(puzzle_mode: bool) -> bool:
+    """Puzzle mode no longer blocks paste — puzzle save strings must apply."""
+    del puzzle_mode
+    return False
+
+
+def _puzzle_day_window(today: dt.date | None = None) -> list[dt.date]:
+    base = today if today is not None else dt.date.today()
+    return [base - dt.timedelta(days=i) for i in range(10)]
+
+
+def _contrast_fg(bg: tuple[int, int, int]) -> tuple[int, int, int]:
+    """Legible fg for a given bg — mirrors ui._contrast_fg's luminance split."""
+    return (245, 245, 245) if sum(bg) / 3 < 140 else (22, 22, 22)
+
+
+def _fill_bg(text: str, width: int, bg: tuple[int, int, int]) -> str:
+    """Pad `text` (may hold ansi codes) with bg-colored spaces to `width`."""
+    pad = width - _vis(text)
+    if pad > 0:
+        return text + _rgb_bg(*bg) + (" " * pad)
+    return text
+
+
+def _browser_item_bg(index: int) -> tuple[int, int, int]:
+    """Alternating high-contrast browser-item background (fairway-tinted)."""
+    t = theme.get()
+    base = t.fairway_p1 if index % 2 == 0 else t.fairway_p2
+    return _blend(theme.TERMINAL_BASELINE_RGB, base, 0.6)
+
+
+def _browser_tape_strip(p: puzzle.PuzzleSpec) -> str:
+    """1-tall mini-tape with finish-zone BGs through ``max_length``.
+
+    Browser-only: the finish zone spells ``str(min_length)`` left-aligned on
+    the correct finish BGs; any leftover zone columns are ``·``. In-game tape
+    keeps plain empty slots (no digits / dots).
+    """
+    t = theme.get()
+    prefix = list(p.starts_with)
+    prefix_len = len(prefix)
+    zone = ui.puzzle_finish_zone(
+        goal=p.goal,
+        min_length=p.min_length,
+        max_length=p.max_length,
+        human_seat=p.human_seat,
+    )
+    marker_seat = zone.seat if zone.seat is not None else p.human_seat
+    min_digits = str(p.min_length)
+    parts: list[str] = []
+    for i in range(p.max_length):
+        zone_bg = ui.finish_zone_bg(i, 0, zone, marker_seat)
+        if zone_bg is not None:
+            offset = i - zone.lo
+            if offset < len(min_digits):
+                ch = min_digits[offset]
+            else:
+                ch = "\u00b7"
+            parts.append(
+                _rgb_bg(*zone_bg) + _rgb_fg(*_contrast_fg(zone_bg)) + ch
+            )
+            continue
+        bg = (
+            t.stone_prefix_bg
+            if i < prefix_len
+            else (t.stone_p1_bg if i % 2 == 0 else t.stone_p2_bg)
+        )
+        ch = prefix[i] if i < prefix_len else " "
+        fg = _contrast_fg(bg) if ch != " " else bg
+        parts.append(_rgb_bg(*bg) + _rgb_fg(*fg) + ch)
+    return "".join(parts) + RESET
+
+
+_PLAYER_DEPTH_PAD = 7  # spaces where bot{mid}-{end}: sits on the human seat
+
+
+def _browser_seat_prefix(p: puzzle.PuzzleSpec, seat: int) -> str:
+    """``bot{mid}-{end}:`` on the bot seat; 7 spaces on the human seat."""
+    if seat == p.human_seat:
+        return " " * _PLAYER_DEPTH_PAD
+    mid = p.bot_depth_mid if p.bot_depth_mid is not None else p.bot_depth
+    end = p.bot_depth_end if p.bot_depth_end is not None else mid
+    return f"bot{mid}-{end}:"
+
+
+def _puzzle_variant_annotation(
+    p: puzzle.PuzzleSpec,
+) -> tuple[str, tuple[int, int, int]]:
+    """Return (label, rgb). Solved puzzles are unilaterally green."""
+    import puzzle_pool
+
+    idx = p.catalog_index if p.catalog_index is not None else "?"
+    if p.solved:
+        return (
+            f"#{idx} {p.tier} {puzzle_pool.goal_label(p.goal)} · "
+            f"len {p.min_length}-{p.max_length} · solved",
+            puzzle.COLOR_SOLVED,
+        )
+    return (
+        f"#{idx} {p.tier} {puzzle_pool.goal_label(p.goal)} · "
+        f"len {p.min_length}-{p.max_length}",
+        puzzle.tier_color(p.tier),
+    )
+
+
+def _browser_item_lines(
+    p: puzzle.PuzzleSpec,
+    *,
+    solved: bool,
+    is_daily: bool,
+    is_selected: bool,
+    item_width: int,
+    bg: tuple[int, int, int],
+) -> list[str]:
+    """Two content lines for one browser row (caller adds separator).
+
+    Line 1: ``#NNNN difficulty condition tape``
+    Line 2: ``botM-E:(goals) vs        (goals)`` (7 spaces on human seat)
+    """
+    import puzzle_pool
+
+    del is_daily  # browse chrome uses color; daily tag is for the dailies view
+    idx = p.catalog_index if p.catalog_index is not None else -1
+    tape = _browser_tape_strip(p)
+    color = puzzle.COLOR_SOLVED if solved else puzzle.tier_color(p.tier)
+    marker = "\u25b8 " if is_selected else "  "
+    row0_style = _rgb_bg(*bg) + _rgb_fg(*_contrast_fg(bg))
+    row_style = _rgb_bg(*bg) + _rgb_fg(*color)
+    tier = f"{p.tier:<6}"
+    cond = f"{puzzle_pool.goal_label(p.goal):<7}"
+    line1 = f"#{idx:<4d} {tier} {cond} {tape}"
+    left = (
+        f"{_browser_seat_prefix(p, state.P1)} "
+        f"{state.format_role_goals(p.role_p1, p.role_p2)}"
+    )
+    right = (
+        f"{_browser_seat_prefix(p, state.P2)} "
+        f"{state.format_role_goals(p.role_p2, p.role_p1)}"
+    )
+    line2 = f"{left} vs {right}"
+    return [
+        _fill_bg(row0_style + marker + line1, item_width, bg),
+        _fill_bg(row_style + "  " + line2, item_width, bg),
+    ]
+
+
+def apply_puzzle_to_setup(setup: GameSetup, p: puzzle.PuzzleSpec) -> GameSetup:
+    """Load a puzzle's full match state into setup (Match UI shows import only)."""
+    rare, mover = state.draw_mode_flags(p.draw_mode)
+    # Initial bot depth is midgame; ui switches to end depth at mid_end.
+    mid = p.bot_depth_mid if p.bot_depth_mid is not None else p.bot_depth
+    if p.human_seat == state.P1:
+        p1_depth, p2_depth = None, mid
+    else:
+        p1_depth, p2_depth = mid, None
+    return replace(
+        setup,
+        puzzle_mode=True,
+        advanced=False,
+        variant=p.variant,
+        role_p1=p.role_p1,
+        role_p2=p.role_p2,
+        p1_depth=p1_depth,
+        p2_depth=p2_depth,
+        rare_draws=rare,
+        mover_advantage=mover,
+        start_with=list(p.starts_with),
+        resume_board=None,
+        import_text="",
+        puzzle_goal=p.goal,
+        puzzle_min_length=p.min_length,
+        puzzle_max_length=p.max_length,
+        puzzle_variant=p.variant,
+        puzzle_bot_depth_mid=mid,
+        puzzle_bot_depth_end=p.bot_depth_end,
+        puzzle_mid_end=p.mid_end,
+        puzzle_index=p.catalog_index,
+        puzzle_tier=p.tier,
+        puzzle_index_input=(
+            str(p.catalog_index) if p.catalog_index is not None else ""
+        ),
+        puzzle_filter_tier=p.tier,
+    )
+
+
+_FILTER_TIERS: tuple[str | None, ...] = (None, "hard", "medium", "easy")
+_FILTER_GOALS: tuple[str | None, ...] = (None, "win", "lose", "draw")
+_BROWSER_PAGE = 5
+
+
+def _filter_variant_choices() -> tuple[int | None, ...]:
+    return (None, *tuple(state.VARIANTS.keys()))
+
+
+def _view_switcher_text(view: str) -> str:
+    """Shared row toggling the Roles box between dailies and browse views."""
+    t = theme.get()
+    restore = _box_inner()
+
+    def opt(label: str, active: bool) -> str:
+        style = BOLD + _rgb_fg(*t.accent) if active else _rgb_fg(*t.fg_dim)
+        return style + label + restore
+
+    return (
+        "View    "
+        + opt("dailies", view == "dailies")
+        + "  |  "
+        + opt("browse", view == "browse")
+        + "  "
+        + _rgb_fg(*t.fg_dim)
+        + "(←/→ · space)"
+    )
+
+
+def _focusable_ids_for(
+    setup: GameSetup,
+    *,
+    puzzles: list[puzzle.PuzzleSpec] | None,
+) -> list[str]:
+    """Focus order for the setup menu (excludes Match rows in puzzle mode)."""
+    ids: list[str] = ["puzzle"]
+    if setup.puzzle_mode:
+        ids.append("puzzle_view")
+        if setup.puzzle_view == "dailies":
+            ids.extend(["puzzle_skip_solved", "puzzle_day"])
+            n_daily = len(puzzles) if puzzles else 0
+            for i in range(n_daily):
+                ids.append(f"daily{i}")
+        else:
+            ids.extend(
+                [
+                    "filter_tier",
+                    "filter_variant",
+                    "filter_goal",
+                    "puzzle_index",
+                    "puzzle_random",
+                ]
+            )
+            for i in range(_BROWSER_PAGE):
+                ids.append(f"browse{i}")
+        ids.append("import")
+        return ids
+    ids.append("advanced")
+    if not setup.advanced:
+        for n in state.VARIANTS:
+            ids.append(f"variant{n}")
+    else:
+        ids.extend(["P1_4", "P1_3", "P2_4", "P2_3"])
+    ids.extend(["p1", "p2", "start", "normal", "rare", "mover", "import"])
+    return ids
 
 
 def _pair_status(setup: GameSetup) -> str:
@@ -507,62 +796,271 @@ def _import_display(text: str, cursor: int, focused: bool) -> str:
     return "Import   " + shown + (hint if focused or not text else "")
 
 
+def _setup_help_lines(setup: GameSetup, can_start: bool) -> list[str]:
+    """Setup-menu footer: nav/edit hints, one blank, then start/quit hints.
+
+    Each line within a group is separated by a single line break; the two
+    groups are separated by exactly one blank line (no triple blanks, no
+    per-row spacing).
+    """
+    t = theme.get()
+    enter_hint = (
+        _rgb_fg(*t.ok) + "enter   start game" + RESET
+        if can_start
+        else _rgb_fg(*t.warn) + "enter   (fix pair to start)" + RESET
+    )
+    if setup.puzzle_mode:
+        if setup.puzzle_view == "dailies":
+            move_hint = "  ←/→     day / toggle view"
+            space_hint = "  space   toggle · select day's puzzle"
+        else:
+            move_hint = "  ←/→     filter / browse page / toggle view"
+            space_hint = "  space   toggle · load index · random · select item"
+    else:
+        move_hint = "  ←/→     change side / seat / variant / draw"
+        space_hint = "  space   toggle · cycle letter (advanced runs)"
+    nav_lines = [
+        "  ↑/↓     move focus",
+        move_hint,
+        space_hint,
+        "  import  ←/→ cursor · type/paste · Del clears",
+    ]
+    start_quit_lines = [
+        f"  {enter_hint}",
+        "  q       quit",
+    ]
+    return [*nav_lines, "", *start_quit_lines]
+
+
 def prompt_game_setup(initial: GameSetup | None = None) -> GameSetup | None:
     """Fullscreen setup. Returns configured GameSetup, or None on quit."""
     from ui import read_key_burst  # local import avoids cycle
+
+    import puzzle_pool
+    import puzzles_cache
+
+    puzzles_cache.recover_staging()
 
     setup = initial if initial is not None else default_setup()
     focus = 0
     import_cursor = len(setup.import_text)
     pending_keys: list[str] = []
-    # Re-apply import text if present so resume fields stay in sync.
+    catalog: list[puzzle.PuzzleSpec] = []
+    day_puzzles: list[puzzle.PuzzleSpec] | None = None
+    solved: set[int] = set()
+    daily_window: set[int] = set()
+    calc_note = ""
     if setup.import_text:
         setup = _apply_import_text(setup, setup.import_text)
         import_cursor = len(setup.import_text)
 
-    while True:
-        roles_rows: list[tuple[str, str]] = []
-        roles_rows.append(("advanced", f"Advanced   {_check(setup.advanced)}"))
+    def _refresh_catalog() -> None:
+        nonlocal catalog, solved, daily_window
+        catalog = puzzle_pool.load_puzzle_list()
+        solved = puzzles_cache.solved_indices()
+        today = dt.date.today()
+        daily_window = puzzle_pool.daily_indices_in_window(
+            today,
+            catalog,
+            solved=solved,
+            skip_solved=setup.puzzle_skip_solved,
+        )
 
-        if setup.advanced:
-            t = theme.get()
-            stone = t.stone_noun
-            for prefix, role, other in (
-                ("P1", setup.role_p1, setup.role_p2),
-                ("P2", setup.role_p2, setup.role_p1),
-            ):
-                parts = _role_parts(role)
-                other_goals = state.ROLE_GOALS[other]
+    def _load_puzzles_for_day() -> None:
+        nonlocal day_puzzles, calc_note, setup
+        assert setup.puzzle_day is not None
+        _refresh_catalog()
+        calc_note = f"Loading puzzles for {setup.puzzle_day.isoformat()}…"
+        sys.stdout.write(CLEAR + HIDE + "\r\n " + calc_note + "\r\n")
+        sys.stdout.flush()
+        day_puzzles = puzzles_cache.ensure_day(
+            setup.puzzle_day,
+            skip_solved=setup.puzzle_skip_solved,
+            catalog=catalog,
+        )
+        calc_note = ""
+        if setup.puzzle_index is not None and 0 <= setup.puzzle_index < len(catalog):
+            setup = apply_puzzle_to_setup(setup, catalog[setup.puzzle_index])
+        elif day_puzzles:
+            setup = apply_puzzle_to_setup(setup, day_puzzles[0])
+
+    def _filtered() -> list[puzzle.PuzzleSpec]:
+        return puzzle_pool.filter_puzzles(
+            catalog,
+            tier=setup.puzzle_filter_tier,  # type: ignore[arg-type]
+            variant=setup.puzzle_filter_variant,
+            goal=setup.puzzle_filter_goal,  # type: ignore[arg-type]
+            skip_solved=setup.puzzle_skip_solved,
+            solved=solved,
+        )
+
+    def _select_index(idx: int) -> None:
+        nonlocal setup
+        if 0 <= idx < len(catalog):
+            setup = apply_puzzle_to_setup(setup, catalog[idx])
+
+    if setup.puzzle_mode:
+        _load_puzzles_for_day()
+
+    while True:
+        width = _menu_width(puzzle_mode=setup.puzzle_mode)
+        roles_rows: list[tuple[str, str]] = []
+        roles_rows.append(
+            ("puzzle", f"Puzzle mode  {_check(setup.puzzle_mode)}")
+        )
+        if setup.puzzle_mode:
+            assert setup.puzzle_day is not None
+            roles_rows.append(("puzzle_view", _view_switcher_text(setup.puzzle_view)))
+            if setup.puzzle_view == "dailies":
                 roles_rows.append(
                     (
-                        f"{prefix}_4",
-                        f"{prefix} 4-{stone}  side={parts['4_side']:<5}  "
-                        f"letter={parts['4_anchor']}  "
-                        f"{state.format_goal(4, parts['4_anchor'], parts['4_side'], other_goals=other_goals)}",
+                        "puzzle_skip_solved",
+                        f"Skip solved  {_check(setup.puzzle_skip_solved)}",
                     )
                 )
                 roles_rows.append(
                     (
-                        f"{prefix}_3",
-                        f"{prefix} 3-{stone}  side={parts['3_side']:<5}  "
-                        f"letter={parts['3_anchor']}  "
-                        f"{state.format_goal(3, parts['3_anchor'], parts['3_side'], other_goals=other_goals)}",
+                        "puzzle_day",
+                        f"Puzzle day   {setup.puzzle_day.isoformat()}  "
+                        + _rgb_fg(*theme.get().fg_dim)
+                        + "(←/→ last 10 days)",
                     )
                 )
+                roles_rows.append(("_blank_daily", ""))
+                if day_puzzles:
+                    for i, p in enumerate(day_puzzles):
+                        ann, color = _puzzle_variant_annotation(p)
+                        selected = setup.puzzle_index == p.catalog_index
+                        roles_rows.append(
+                            (
+                                f"daily{i}",
+                                f"{_radio(selected)} daily "
+                                + _rgb_fg(*color)
+                                + ann,
+                            )
+                        )
+            else:
+                tier_lab = setup.puzzle_filter_tier or "all"
+                var_lab = (
+                    f"variant{setup.puzzle_filter_variant}"
+                    if setup.puzzle_filter_variant is not None
+                    else "all"
+                )
+                goal_lab = (
+                    puzzle_pool.goal_label(setup.puzzle_filter_goal)
+                    if setup.puzzle_filter_goal
+                    else "all"
+                )
+                roles_rows.append(
+                    ("filter_tier", f"Filter difficulty  {tier_lab}  (←/→)")
+                )
+                roles_rows.append(
+                    ("filter_variant", f"Filter variant     {var_lab}  (←/→)")
+                )
+                roles_rows.append(
+                    ("filter_goal", f"Filter condition   {goal_lab}  (←/→)")
+                )
+                idx_shown = (
+                    setup.puzzle_index_input
+                    if setup.puzzle_index_input
+                    else (
+                        str(setup.puzzle_index)
+                        if setup.puzzle_index is not None
+                        else "—"
+                    )
+                )
+                roles_rows.append(
+                    (
+                        "puzzle_index",
+                        f"Index   {idx_shown}  "
+                        + _rgb_fg(*theme.get().fg_dim)
+                        + "(type · space load)",
+                    )
+                )
+                roles_rows.append(
+                    (
+                        "puzzle_random",
+                        "Random  "
+                        + (
+                            setup.puzzle_filter_tier
+                            if setup.puzzle_filter_tier
+                            else "any"
+                        )
+                        + "  (space)",
+                    )
+                )
+                filtered = _filtered()
+                if setup.puzzle_browse_offset >= max(1, len(filtered)):
+                    setup = replace(setup, puzzle_browse_offset=0)
+                page = filtered[
+                    setup.puzzle_browse_offset : setup.puzzle_browse_offset
+                    + _BROWSER_PAGE
+                ]
+                roles_rows.append(
+                    (
+                        "_browse_hdr",
+                        f"Browse  {len(filtered)} puzzles  "
+                        + _rgb_fg(*theme.get().fg_dim)
+                        + "(←/→ page)",
+                    )
+                )
+                item_width = max(0, width - 4)
+                for bi, p in enumerate(page):
+                    idx = p.catalog_index if p.catalog_index is not None else -1
+                    is_solved = idx in solved or p.solved
+                    is_daily = idx in daily_window
+                    item_lines = _browser_item_lines(
+                        p,
+                        solved=is_solved,
+                        is_daily=is_daily,
+                        is_selected=setup.puzzle_index == idx,
+                        item_width=item_width,
+                        bg=_browser_item_bg(bi),
+                    )
+                    for li, line in enumerate(item_lines):
+                        rid = f"browse{bi}" if li == 0 else f"_b{bi}_{li}"
+                        roles_rows.append((rid, line))
+                    # Full display width, not a short fixed-length rule.
+                    roles_rows.append((f"_sep{bi}", "─" * item_width))
         else:
-            for n, (a, b) in state.VARIANTS.items():
-                roles_rows.append(
-                    (
-                        f"variant{n}",
+            roles_rows.append(("advanced", f"Advanced   {_check(setup.advanced)}"))
+
+            if setup.advanced:
+                t = theme.get()
+                stone = t.stone_noun
+                for prefix, role, other in (
+                    ("P1", setup.role_p1, setup.role_p2),
+                    ("P2", setup.role_p2, setup.role_p1),
+                ):
+                    parts = _role_parts(role)
+                    other_goals = state.ROLE_GOALS[other]
+                    roles_rows.append(
+                        (
+                            f"{prefix}_4",
+                            f"{prefix} 4-{stone}  side={parts['4_side']:<5}  "
+                            f"letter={parts['4_anchor']}  "
+                            f"{state.format_goal(4, parts['4_anchor'], parts['4_side'], other_goals=other_goals)}",
+                        )
+                    )
+                    roles_rows.append(
+                        (
+                            f"{prefix}_3",
+                            f"{prefix} 3-{stone}  side={parts['3_side']:<5}  "
+                            f"letter={parts['3_anchor']}  "
+                            f"{state.format_goal(3, parts['3_anchor'], parts['3_side'], other_goals=other_goals)}",
+                        )
+                    )
+            else:
+                for n, (a, b) in state.VARIANTS.items():
+                    label = (
                         f"{_radio(setup.variant == n)} variant{n}  "
                         f"{state.format_role_goals(a, b)}  vs  "
-                        f"{state.format_role_goals(b, a)}",
+                        f"{state.format_role_goals(b, a)}"
                     )
-                )
+                    roles_rows.append((f"variant{n}", label))
 
-        # Blank, then Pair (advanced) + Balance with no gap between them.
         roles_rows.append(("_blank_bal", ""))
-        if setup.advanced:
+        if setup.advanced and not setup.puzzle_mode:
             roles_rows.append(
                 (
                     "pair",
@@ -570,57 +1068,74 @@ def prompt_game_setup(initial: GameSetup | None = None) -> GameSetup | None:
                     f"{state.format_role_goals(setup.role_p2, setup.role_p1)}",
                 )
             )
-        roles_rows.append(("status", "Balance: " + _pair_status(setup)))
+        if setup.puzzle_mode and calc_note:
+            roles_rows.append(("status", calc_note))
+        elif setup.puzzle_mode and setup.puzzle_index is not None:
+            roles_rows.append(
+                (
+                    "status",
+                    f"Selected #{setup.puzzle_index}"
+                    + (
+                        f"  {setup.puzzle_filter_tier}"
+                        if setup.puzzle_filter_tier
+                        else ""
+                    ),
+                )
+            )
+        else:
+            roles_rows.append(("status", "Balance: " + _pair_status(setup)))
 
         normal = not setup.rare_draws and not setup.mover_advantage
-        match_rows: list[tuple[str, str]] = [
-            ("p1", f"P1 (first)   {_seat_label(setup.p1_depth)}"),
-            ("p2", f"P2 (second)  {_seat_label(setup.p2_depth)}"),
-            ("_blank_start", ""),
-            (
-                "start",
-                "Start-with   "
-                + ("".join(setup.start_with) if setup.start_with else "—")
-                + "   "
-                + _rgb_fg(*theme.get().fg_dim)
-                + "(x/o/? · ⌫ · c clear)",
-            ),
-            ("normal", f"{_radio(normal)} Normal draws"),
-            ("rare", f"{_radio(setup.rare_draws)} Rare draws"),
-            ("mover", f"{_radio(setup.mover_advantage)} Mover advantage"),
-            ("import", _import_display(setup.import_text, import_cursor, False)),
-        ]
+        if setup.puzzle_mode:
+            # Hide seats / start-with / draw modes — only import stays visible.
+            match_rows: list[tuple[str, str]] = [
+                ("import", _import_display(setup.import_text, import_cursor, False)),
+            ]
+        else:
+            match_rows = [
+                ("p1", f"P1 (first)   {_seat_label(setup.p1_depth)}"),
+                ("p2", f"P2 (second)  {_seat_label(setup.p2_depth)}"),
+                ("_blank_start", ""),
+                (
+                    "start",
+                    "Start-with   "
+                    + ("".join(setup.start_with) if setup.start_with else "—")
+                    + "   "
+                    + _rgb_fg(*theme.get().fg_dim)
+                    + "(x/o/? · ⌫ · c clear)",
+                ),
+                ("normal", f"{_radio(normal)} Normal draws"),
+                ("rare", f"{_radio(setup.rare_draws)} Rare draws"),
+                ("mover", f"{_radio(setup.mover_advantage)} Mover advantage"),
+                ("import", _import_display(setup.import_text, import_cursor, False)),
+            ]
 
-        focusable_ids = [
-            rid
-            for rid, _ in roles_rows + match_rows
-            if not rid.startswith("_") and rid not in ("status", "pair")
-        ]
+        focusable_ids = _focusable_ids_for(setup, puzzles=day_puzzles)
         if focus >= len(focusable_ids):
             focus = max(0, len(focusable_ids) - 1)
         focus_id = focusable_ids[focus]
 
-        # Refresh import row with cursor when focused.
-        match_rows[-1] = (
-            "import",
-            _import_display(setup.import_text, import_cursor, focus_id == "import"),
-        )
+        if focus_id == "import" or not setup.puzzle_mode:
+            match_rows[-1] = (
+                "import",
+                _import_display(
+                    setup.import_text, import_cursor, focus_id == "import"
+                ),
+            )
 
-        width = _menu_width()
-        # Keep blank spacer rows; they render as empty lines inside the box.
         roles_body_final = [
             (rid, text, rid == focus_id) for rid, text in roles_rows
         ]
 
         match_body: list[tuple[str, str, bool]] = []
-        for rid, text in match_rows:
-            if rid == "_blank_start":
+        for mrid, text in match_rows:
+            if mrid == "_blank_start":
                 match_body.append(("_pad", "", False))
                 continue
-            match_body.append((rid, text, rid == focus_id))
+            match_body.append((mrid, text, mrid == focus_id))
 
         lines = [CLEAR + HIDE]
-        lines.extend(_title_box(width))
+        lines.extend(_title_box(width, puzzle_mode=setup.puzzle_mode))
         lines.append("")
         lines.extend(_box("Roles", roles_body_final, width))
         lines.append("")
@@ -628,34 +1143,18 @@ def prompt_game_setup(initial: GameSetup | None = None) -> GameSetup | None:
         lines.append("")
 
         can_start = state.is_valid_pair(setup.role_p1, setup.role_p2)
-        t = theme.get()
-        enter_hint = (
-            _rgb_fg(*t.ok) + "enter   start game" + RESET
-            if can_start
-            else _rgb_fg(*t.warn) + "enter   (fix pair to start)" + RESET
-        )
-        lines += [
-            "  ↑/↓     move focus",
-            "  ←/→     change side / seat / variant / draw",
-            "  space   toggle · cycle letter (advanced runs)",
-            "  import  ←/→ cursor · type/paste · Del clears",
-            f"  {enter_hint}",
-            "  q       quit",
-            "",
-        ]
+        if setup.puzzle_mode:
+            can_start = can_start and setup.puzzle_index is not None
+        lines.extend(_setup_help_lines(setup, can_start))
         sys.stdout.write("\r\n".join(" " + ln for ln in lines) + "\r\n")
         sys.stdout.flush()
 
         if pending_keys:
-            # Drain as one burst so a queued paste tail is not re-split.
             burst = pending_keys
             pending_keys = []
         else:
-            # Light coalesce only — paste settle below owns the text wait.
-            # Short window so arrow / backspace key-repeat stays responsive.
             burst = read_key_burst(paste_grace_s=0.0, window_s=0.03)
 
-        # Navigation bursts never paste-debounce. Apply repeats in one frame.
         if burst and all(k in _ARROW_KEYS for k in burst):
             focus, import_cursor, unhandled = _apply_arrow_burst(
                 burst,
@@ -685,21 +1184,31 @@ def prompt_game_setup(initial: GameSetup | None = None) -> GameSetup | None:
                 cur -= 1
             setup = _apply_import_text(setup, text)
             import_cursor = cur
+            if setup.puzzle_mode and setup.puzzle_index is not None:
+                _refresh_catalog()
+                _select_index(setup.puzzle_index)
             continue
 
-        # Paste: collect pastable chars (max 200ms, idle-ends sooner), then redraw.
-        # Non-pastable keys abort settle immediately and are handled this frame.
-        if _should_paste_settle(burst, focus_id):
+        if _should_paste_settle(burst, focus_id) and not _should_ignore_paste(
+            setup.puzzle_mode
+        ):
             burst, leftover = _settle_burst(burst, _PASTE_SETTLE_S, _PASTE_IDLE_S)
             if _burst_is_import_paste(burst, focus_id) or _burst_text(burst):
                 pasted = _burst_text(burst)
                 if pasted:
+                    was_puzzle = setup.puzzle_mode
                     setup, import_cursor = _insert_import(
                         setup, setup.import_text, import_cursor, pasted
                     )
                     if "import" in focusable_ids:
                         focus = focusable_ids.index("import")
                         focus_id = "import"
+                    if setup.puzzle_mode and setup.puzzle_index is not None:
+                        if not was_puzzle or not catalog:
+                            _load_puzzles_for_day()
+                        else:
+                            _refresh_catalog()
+                            _select_index(setup.puzzle_index)
             if leftover and all(k in _ARROW_KEYS for k in leftover):
                 focus, import_cursor, unhandled = _apply_arrow_burst(
                     leftover,
@@ -713,14 +1222,11 @@ def prompt_game_setup(initial: GameSetup | None = None) -> GameSetup | None:
                     pending_keys.extend(unhandled)
                 continue
             if leftover:
-                # Non-arrow nav (delete/enter/…) — handle next without re-waiting.
                 pending_keys.extend(leftover)
                 continue
             if _burst_text(burst):
                 continue
-            # Settled empty — fall through.
 
-        # Multi-key non-paste: handle first now, queue the rest.
         if len(burst) > 1:
             pending_keys.extend(burst[1:])
             burst = [burst[0]]
@@ -737,7 +1243,10 @@ def prompt_game_setup(initial: GameSetup | None = None) -> GameSetup | None:
             focus = (focus + 1) % len(focusable_ids)
             continue
         if key == "enter":
-            if state.is_valid_pair(setup.role_p1, setup.role_p2):
+            # Puzzle mode: Enter ONLY starts the game. It never selects daily
+            # slots, loads the index field, picks random, or selects a browse
+            # item — Space and arrow keys own all of that (see below).
+            if can_start and state.is_valid_pair(setup.role_p1, setup.role_p2):
                 return setup
             continue
 
@@ -764,21 +1273,168 @@ def prompt_game_setup(initial: GameSetup | None = None) -> GameSetup | None:
                 continue
             if len(key) == 1 and key.isprintable():
                 setup, import_cursor = _insert_import(setup, text, cur, key)
+                if setup.puzzle_mode and setup.puzzle_index is not None:
+                    _refresh_catalog()
+                    _select_index(setup.puzzle_index)
                 continue
             continue
 
+        if rid == "puzzle_index" and setup.puzzle_mode:
+            if key == "backspace":
+                setup = replace(
+                    setup, puzzle_index_input=setup.puzzle_index_input[:-1]
+                )
+                continue
+            if key.isdigit():
+                setup = replace(
+                    setup, puzzle_index_input=setup.puzzle_index_input + key
+                )
+                continue
+            if key == "space":
+                try:
+                    idx = int(setup.puzzle_index_input.strip())
+                except ValueError:
+                    idx = -1
+                if 0 <= idx < len(catalog):
+                    _select_index(idx)
+                continue
+
         handled = False
-        if rid == "normal" and key in ("left", "right", "space"):
-            setup = replace(setup, rare_draws=False, mover_advantage=False)
+        if rid == "puzzle" and key in ("left", "right", "space"):
+            turning_on = not setup.puzzle_mode
+            setup = replace(setup, puzzle_mode=turning_on, advanced=False)
+            if turning_on:
+                _load_puzzles_for_day()
+            else:
+                day_puzzles = None
+                setup = replace(
+                    setup,
+                    puzzle_goal=None,
+                    puzzle_min_length=None,
+                    puzzle_max_length=None,
+                    puzzle_variant=None,
+                    puzzle_bot_depth_mid=None,
+                    puzzle_bot_depth_end=None,
+                    puzzle_mid_end=None,
+                    puzzle_index=None,
+                )
             handled = True
+        elif rid == "puzzle_view" and key in ("left", "right", "space"):
+            setup = replace(
+                setup,
+                puzzle_view="browse" if setup.puzzle_view == "dailies" else "dailies",
+            )
+            handled = True
+        elif rid == "puzzle_skip_solved" and key in ("left", "right", "space"):
+            setup = replace(
+                setup, puzzle_skip_solved=not setup.puzzle_skip_solved
+            )
+            _load_puzzles_for_day()
+            handled = True
+        elif rid == "puzzle_day" and key in ("left", "right"):
+            assert setup.puzzle_day is not None
+            window = _puzzle_day_window()
+            idx = (
+                window.index(setup.puzzle_day)
+                if setup.puzzle_day in window
+                else 0
+            )
+            delta = 1 if key == "right" else -1
+            setup = replace(
+                setup, puzzle_day=window[(idx + delta) % len(window)]
+            )
+            _load_puzzles_for_day()
+            handled = True
+        elif rid == "filter_tier" and key in ("left", "right"):
+            setup = replace(
+                setup,
+                puzzle_filter_tier=_cycle(
+                    _FILTER_TIERS,
+                    setup.puzzle_filter_tier,
+                    1 if key == "right" else -1,
+                ),
+                puzzle_browse_offset=0,
+            )
+            handled = True
+        elif rid == "filter_variant" and key in ("left", "right"):
+            choices = _filter_variant_choices()
+            setup = replace(
+                setup,
+                puzzle_filter_variant=_cycle(
+                    choices,
+                    setup.puzzle_filter_variant,
+                    1 if key == "right" else -1,
+                ),
+                puzzle_browse_offset=0,
+            )
+            handled = True
+        elif rid == "filter_goal" and key in ("left", "right"):
+            setup = replace(
+                setup,
+                puzzle_filter_goal=_cycle(
+                    _FILTER_GOALS,
+                    setup.puzzle_filter_goal,
+                    1 if key == "right" else -1,
+                ),
+                puzzle_browse_offset=0,
+            )
+            handled = True
+        elif rid.startswith("browse") and key in ("left", "right", "space"):
+            filtered = _filtered()
+            if key in ("left", "right") and filtered:
+                delta = _BROWSER_PAGE if key == "right" else -_BROWSER_PAGE
+                nxt = max(
+                    0,
+                    min(
+                        setup.puzzle_browse_offset + delta,
+                        max(0, len(filtered) - _BROWSER_PAGE),
+                    ),
+                )
+                setup = replace(setup, puzzle_browse_offset=nxt)
+            elif key == "space":
+                page = filtered[
+                    setup.puzzle_browse_offset : setup.puzzle_browse_offset
+                    + _BROWSER_PAGE
+                ]
+                try:
+                    bi = int(rid.removeprefix("browse"))
+                except ValueError:
+                    bi = -1
+                if 0 <= bi < len(page) and page[bi].catalog_index is not None:
+                    _select_index(page[bi].catalog_index)
+            handled = True
+        elif rid == "puzzle_random" and key in ("left", "right", "space"):
+            picked = puzzle_pool.pick_random_index(
+                catalog,
+                tier=setup.puzzle_filter_tier,  # type: ignore[arg-type]
+                skip_solved=setup.puzzle_skip_solved,
+                solved=solved,
+            )
+            if picked is not None:
+                _select_index(picked)
+            handled = True
+        elif rid.startswith("daily") and key in ("left", "right", "space"):
+            if day_puzzles:
+                i = int(rid.removeprefix("daily"))
+                if 0 <= i < len(day_puzzles):
+                    setup = apply_puzzle_to_setup(setup, day_puzzles[i])
+            handled = True
+        elif rid == "normal" and key in ("left", "right", "space"):
+            if not setup.puzzle_mode:
+                setup = replace(setup, rare_draws=False, mover_advantage=False)
+                handled = True
         elif rid == "rare" and key in ("left", "right", "space"):
-            setup = replace(setup, rare_draws=True, mover_advantage=False)
-            handled = True
+            if not setup.puzzle_mode:
+                setup = replace(setup, rare_draws=True, mover_advantage=False)
+                handled = True
         elif rid == "mover" and key in ("left", "right", "space"):
-            setup = replace(setup, mover_advantage=True, rare_draws=False)
-            handled = True
+            if not setup.puzzle_mode:
+                setup = replace(setup, mover_advantage=True, rare_draws=False)
+                handled = True
         elif rid == "advanced" and key in ("left", "right", "space"):
-            if setup.advanced:
+            if setup.puzzle_mode:
+                handled = True
+            elif setup.advanced:
                 setup = _apply_variant(setup, setup.variant)
             else:
                 setup = replace(setup, advanced=True)
@@ -787,7 +1443,7 @@ def prompt_game_setup(initial: GameSetup | None = None) -> GameSetup | None:
             n = int(rid.removeprefix("variant"))
             setup = _apply_variant(setup, n)
             handled = True
-        elif rid in ("p1", "p2") and key in ("left", "right"):
+        elif rid in ("p1", "p2") and key in ("left", "right") and not setup.puzzle_mode:
             delta = -1 if key == "left" else 1
             cur = setup.p1_depth if rid == "p1" else setup.p2_depth
             nxt = _cycle(_SEAT_CHOICES, cur, delta)
@@ -795,7 +1451,7 @@ def prompt_game_setup(initial: GameSetup | None = None) -> GameSetup | None:
                 setup, **({"p1_depth": nxt} if rid == "p1" else {"p2_depth": nxt})
             )
             handled = True
-        elif rid == "start":
+        elif rid == "start" and not setup.puzzle_mode:
             if key in ("x", "X", "o", "O", "1", "2", "0"):
                 from save_state import stone_char
 
@@ -831,8 +1487,12 @@ def prompt_game_setup(initial: GameSetup | None = None) -> GameSetup | None:
                     setup = replace(setup, role_p2=new_role)
                 handled = True
 
-        if not handled and len(key) == 1 and key.isprintable():
-            # Stray printable (e.g. leading glyph of a paste) → import field.
+        if (
+            not handled
+            and not setup.puzzle_mode
+            and len(key) == 1
+            and key.isprintable()
+        ):
             setup, import_cursor = _insert_import(
                 setup, setup.import_text, import_cursor, key
             )

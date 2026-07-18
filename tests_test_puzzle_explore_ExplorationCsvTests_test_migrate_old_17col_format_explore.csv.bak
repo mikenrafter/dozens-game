@@ -1,0 +1,2 @@
+day,variant,tier,path_index,starts_with,min_length,max_length,draw_mode,goal,bot_depth,human_seat,role_p1,role_p2,mc_hits,solutions,elapsed_ms,status
+2026-07-16,3,easy,0,XOX,16,19,rare,win,4,0,3(4O)-4(3O),3(4X)-4(3X),2,5,1234,counted
