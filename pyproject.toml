@@ -1,0 +1,14 @@
+[tool.poetry]
+name = "kissytape"
+version = "0.1.0"
+description = "Dozens / Kissytape TUI game"
+authors = []
+packages = []
+
+[tool.poetry.dependencies]
+python = "^3.10"
+pynacl = "^1.5"
+
+[build-system]
+requires = ["poetry-core"]
+build-backend = "poetry.core.masonry.api"

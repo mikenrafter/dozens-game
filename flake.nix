@@ -19,6 +19,7 @@
           pkgs.cargo
           pkgs.maturin
           pkgs.pkg-config
+          pkgs.python3Packages.pynacl
         ];
         buildInputs = [ pkgs.python3 ];
       };
