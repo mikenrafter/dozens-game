@@ -628,9 +628,13 @@ def _decode_key(ch: str) -> str:
             more = sys.stdin.read(1)
             if more == "~":
                 return "delete"
+        if rest == "[Z":
+            return "shift_tab"
         return "esc"
     if ch in ("\r", "\n"):
         return "enter"
+    if ch == "\t":
+        return "tab"
     if ch == " ":
         return "space"
     if ch in ("q", "Q", "\x03"):

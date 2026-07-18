@@ -72,7 +72,7 @@ class FocusableIdsTests(unittest.TestCase):
         for rid in ("p1", "p2", "start", "normal", "rare", "mover"):
             self.assertNotIn(rid, ids)
         self.assertIn("puzzle", ids)
-        self.assertIn("puzzle_view", ids)
+        self.assertNotIn("puzzle_view", ids)  # view is now the box-title tab strip
         self.assertIn("puzzle_day", ids)
         self.assertIn("puzzle_skip_solved", ids)
         self.assertIn("daily0", ids)
@@ -95,7 +95,7 @@ class FocusableIdsTests(unittest.TestCase):
         for rid in ("p1", "p2", "start", "normal", "rare", "mover"):
             self.assertNotIn(rid, ids)
         self.assertIn("puzzle", ids)
-        self.assertIn("puzzle_view", ids)
+        self.assertNotIn("puzzle_view", ids)  # view is now the box-title tab strip
         self.assertIn("filter_tier", ids)
         self.assertIn("filter_variant", ids)
         self.assertIn("filter_goal", ids)
@@ -221,8 +221,9 @@ class EnterOnlyStartsInPuzzleModeTests(unittest.TestCase):
         self.assertEqual(result.puzzle_index, 0)
 
     def test_space_on_browse_item_selects_it_then_enter_starts(self) -> None:
+        # right on tab (focus 0) switches Daily → Catalog; 7 downs lands on browse1.
         result = self._drive(
-            [["down"], ["space"], ["down"] * 7, ["space"], ["enter"]],
+            [["right"], ["down"] * 7, ["space"], ["enter"]],
             day_puzzles_n=1,
         )
         self.assertIsNotNone(result)
@@ -239,7 +240,7 @@ class EnterOnlyStartsInPuzzleModeTests(unittest.TestCase):
 
     def test_space_on_daily_item_applies_it(self) -> None:
         result = self._drive(
-            [["down"] * 5, ["space"], ["enter"]], day_puzzles_n=2
+            [["down"] * 4, ["space"], ["enter"]], day_puzzles_n=2
         )
         self.assertIsNotNone(result)
         assert result is not None
@@ -259,8 +260,9 @@ class EnterOnlyStartsInPuzzleModeTests(unittest.TestCase):
         self.assertEqual(result.puzzle_index, 0)
 
     def test_space_on_puzzle_index_field_loads_typed_digits(self) -> None:
+        # right on tab switches Daily → Catalog; 4 downs lands on puzzle_index.
         result = self._drive(
-            [["down"], ["space"], ["down"] * 4, ["2"], ["space"], ["enter"]],
+            [["right"], ["down"] * 4, ["2"], ["space"], ["enter"]],
             day_puzzles_n=1,
         )
         self.assertIsNotNone(result)
@@ -315,7 +317,8 @@ class ViewSwitcherTests(unittest.TestCase):
         self.assertEqual(result.puzzle_view, "dailies")
 
     def test_arrow_on_switcher_toggles_view(self) -> None:
-        result = self._drive([["down"], ["right"], ["enter"]], day_puzzles_n=1)
+        # right on the tab row (focus 0) cycles Daily → Catalog (browse).
+        result = self._drive([["right"], ["enter"]], day_puzzles_n=1)
         self.assertIsNotNone(result)
         assert result is not None
         self.assertEqual(result.puzzle_view, "browse")
@@ -341,7 +344,7 @@ class SetupHelpLinesTests(unittest.TestCase):
         # No blank line anywhere except the single group separator.
         nav = lines[: blank_idx[0]]
         start_quit = lines[blank_idx[0] + 1 :]
-        self.assertEqual(len(nav), 4)
+        self.assertEqual(len(nav), 5)
         self.assertEqual(len(start_quit), 2)
         self.assertTrue(all(ln for ln in nav))
         self.assertTrue(all(ln for ln in start_quit))

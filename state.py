@@ -493,6 +493,9 @@ def _variants_from_stats(
 VARIANTS: dict[int, tuple[str, str]] = _variants_from_stats(
     _CASCADE_FINAL_STATS, _CASCADE_ALL_STATS, n=5
 )
+# "Classic" – pure-start mirror: each seat aims same-side starts, opposite stones.
+# P1 needs 4×(O-start len3) + 3×(X-start len4); P2 is the mirror image.
+VARIANTS[6] = ("3(X4)-4(O3)", "3(O4)-4(X3)")
 
 # Full neither-mode ranking across all cascade stages (unique effective keys).
 # Includes less-balanced matchups so players still see who has the edge.
@@ -503,24 +506,28 @@ ALL_RANKED_PAIRS: list[tuple[str, str]] = list(
 )
 
 
-def _build_exploration_variants(n: int = 20) -> dict[int, tuple[str, str]]:
+def _build_exploration_variants(n: int = 21) -> dict[int, tuple[str, str]]:
     """Distinct effective matchups for puzzle exploration.
 
-    Only non-overlapping role pairs (`is_valid_pair`). Starts with cascade-ranked
-    (balanced) pairs, then fills with the remaining less-balanced effective keys
-    up to `n` slots.
+    Seeds from curated VARIANTS (preserving slot numbers with normal mode),
+    then fills with cascade-ranked valid pairs, then remaining valid pairs.
     """
     from itertools import combinations
 
-    seen_eff: set[tuple[tuple[str, str], tuple[str, str]]] = set()
+    out: dict[int, tuple[str, str]] = dict(VARIANTS)
+    seen_eff: set[tuple[tuple[str, str], tuple[str, str]]] = {
+        effective_pair_key(*p) for p in out.values()
+    }
+
+    seen_eff_all: set[tuple[tuple[str, str], tuple[str, str]]] = set()
     all_pairs: list[tuple[str, str]] = []
     for a, b in combinations(sorted(ROLE_GOALS), 2):
         if not is_valid_pair(a, b):
             continue
         key = effective_pair_key(a, b)
-        if key in seen_eff:
+        if key in seen_eff_all:
             continue
-        seen_eff.add(key)
+        seen_eff_all.add(key)
         all_pairs.append((a, b))
 
     ranked = [
@@ -530,12 +537,21 @@ def _build_exploration_variants(n: int = 20) -> dict[int, tuple[str, str]]:
     ]
     ranked_keys = {effective_pair_key(*p) for p in ranked}
     tail = [p for p in all_pairs if effective_pair_key(*p) not in ranked_keys]
-    ordered = ranked + tail
-    return {i + 1: ordered[i] for i in range(min(n, len(ordered)))}
+
+    for pair in ranked + tail:
+        if len(out) >= n:
+            break
+        key = effective_pair_key(*pair)
+        if key in seen_eff:
+            continue
+        seen_eff.add(key)
+        out[len(out) + 1] = pair
+
+    return out
 
 
 # Puzzle exploration index: non-overlapping effective matchups only.
-EXPLORATION_VARIANTS: dict[int, tuple[str, str]] = _build_exploration_variants(20)
+EXPLORATION_VARIANTS: dict[int, tuple[str, str]] = _build_exploration_variants(21)
 
 
 def variant_roles(variant: int) -> tuple[str, str]:

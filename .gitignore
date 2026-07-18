@@ -8,6 +8,7 @@ puzzles-cache.new.json
 probe_*.csv
 !probe_day_explore.csv
 probe_*.log
+*.bak
 .niri-workspace.yaml
 engine/target/
 *.so
