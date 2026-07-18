@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import random
 import re
 import select
@@ -11,7 +12,10 @@ import threading
 import time
 import tty
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from net import NetSession
 
 import state
 import theme
@@ -74,6 +78,210 @@ _HEART_ART = (
 )
 _HEART_ART_COUNT = 3
 _HEART_ART_GAP = " "
+
+
+# ---------------------------------------------------------------------------
+# Net helpers (no import of net at module scope)
+# ---------------------------------------------------------------------------
+
+def _board_hash(board: list[str]) -> str:
+    """Short SHA-256 digest of the current board for desync detection."""
+    return hashlib.sha256("".join(board).encode()).hexdigest()[:8]
+
+
+def _show_net_connecting_overlay(setup: "GameSetup") -> None:  # type: ignore[name-defined]
+    if setup.net_mode == "host":
+        msg = f"Waiting for opponent on port {setup.net_port}…\n(press Ctrl-C to cancel)"
+    else:
+        msg = f"Connecting to {setup.net_host_addr}…"
+    sys.stdout.write(CLEAR + HIDE + msg + "\n")
+    sys.stdout.flush()
+
+
+def _show_net_error(msg: str) -> None:
+    sys.stdout.write(
+        CLEAR + HIDE + f"Network error: {msg}\n\nPress any key to return to menu."
+    )
+    sys.stdout.flush()
+    read_key()
+
+
+def _show_fingerprint_screen(fp: str, *, is_host: bool) -> bool:
+    sys.stdout.write(
+        CLEAR
+        + HIDE
+        + f"Security fingerprint: {fp}\n\n"
+        "Verbally confirm this matches your opponent's display.\n"
+        "Press Enter to continue, q to abort.\n"
+    )
+    sys.stdout.flush()
+    while True:
+        key = read_key()
+        if key in ("enter", "space"):
+            return True
+        if key in ("q", "Q", "quit"):
+            return False
+
+
+def _teardown_net_session(setup: "GameSetup", recv_thread=None) -> None:  # type: ignore[name-defined]
+    from net import Phase  # lazy
+    session = setup.net_session
+    if session is None or session._closed:
+        return
+    try:
+        session.send("BYE", fields={})
+    except Exception:
+        pass
+    session.close()
+    if recv_thread is not None and recv_thread.is_alive():
+        recv_thread.join(timeout=2.0)
+    try:
+        session._sock.close()
+    except Exception:
+        pass
+
+
+def _attention_burst(seat: int, redraw_fn) -> None:
+    """One-shot 600ms attention animation after 4s of opponent silence."""
+    sys.stdout.write("\a")
+    sys.stdout.flush()
+    for border_hidden in (True, False, True, False):
+        if border_hidden:
+            sys.stdout.write(DIM)
+            sys.stdout.flush()
+        else:
+            redraw_fn()
+        time.sleep(0.15)
+
+
+def run_remote_turn(
+    board: list[str],
+    turn: int,
+    winner: int | None,
+    session: "NetSession",
+    setup: "GameSetup",  # type: ignore[name-defined]
+    bots: dict[int, int],
+    human: int | None,
+    rare_draws: bool,
+    mover_advantage: bool,
+    prefix_len: int,
+    save_header: str,
+    view_box: list[int],
+    ff_box: list[bool],
+    finish_zone: "FinishZone | None" = None,
+) -> tuple[int, int | None, int] | None:
+    """Wait for the remote player's move. Returns (turn, winner, choice) or None."""
+    from net import ProtocolError, ATTENTION_TIMEOUT_S  # lazy
+
+    board_s = "".join(board)
+
+    def show_thinking(dots: str, choice: int) -> None:
+        sys.stdout.write(
+            render(
+                board_s,
+                turn,
+                choice,
+                winner,
+                bots,
+                human,
+                active_bot=None,
+                bot_dots=dots,
+                view_index=view_box[0],
+                prefix_len=prefix_len,
+                save_header=save_header,
+                bot_vbot=False,
+                fast_forward=ff_box[0],
+                finish_zone=finish_zone,
+            )
+        )
+        sys.stdout.flush()
+
+    show_thinking(".", 0)
+
+    move_result: list[dict] = []
+    recv_error: list[BaseException] = []
+    last_msg_mono: list[float] = [time.monotonic()]
+
+    def recv_loop() -> None:
+        while True:
+            try:
+                msg = session.recv(timeout_s=None)
+            except Exception as exc:
+                recv_error.append(exc)
+                break
+            if msg is None:
+                break
+            last_msg_mono[0] = time.monotonic()
+            if msg.get("type") == "PING":
+                continue
+            if msg.get("type") == "MOVE":
+                move_result.append(msg)
+                break
+            # Unknown/unexpected type — stop
+            break
+
+    recv_thread = threading.Thread(target=recv_loop, daemon=True)
+    recv_thread.start()
+
+    dot_n = 1
+    dot_deadline = time.monotonic() + 0.4
+    attention_fired = False
+
+    while recv_thread.is_alive():
+        key = poll_key(0.05)
+        if key == "quit":
+            recv_thread.join(timeout=2.0)
+            return None
+        if key == "left":
+            view_box[0] = max(0, view_box[0] - 1)
+        elif key == "right":
+            view_box[0] = min(max_view_index(board_s), view_box[0] + 1)
+
+        now = time.monotonic()
+
+        # Attention burst after ATTENTION_TIMEOUT_S of silence
+        if not attention_fired and (now - last_msg_mono[0]) >= ATTENTION_TIMEOUT_S:
+            attention_fired = True
+            _attention_burst(turn, lambda: show_thinking("." * dot_n, 0))
+
+        # Dot animation
+        if now >= dot_deadline:
+            show_thinking("." * dot_n, 0)
+            dot_n = 1 if dot_n >= 3 else dot_n + 1
+            dot_deadline = now + 0.4
+
+    recv_thread.join(timeout=2.0)
+
+    if recv_error:
+        _show_net_error(f"Connection lost: {recv_error[0]}")
+        return None
+
+    if not move_result:
+        _show_net_error("Connection lost (no MOVE received)")
+        return None
+
+    msg = move_result[0]
+
+    # Desync check
+    if msg.get("board_hash") != _board_hash(board):
+        _show_net_error("Board desync detected")
+        return None
+
+    import state as _state
+    try:
+        choice = list(_state.SYMBOLS).index(msg["stone"])
+    except (ValueError, KeyError):
+        _show_net_error(f"Invalid stone in MOVE: {msg.get('stone')!r}")
+        return None
+
+    nturn, nwinner = _state.apply_move(
+        board,
+        turn,
+        choice,
+        rare_draws=rare_draws,
+        mover_advantage=mover_advantage,
+    )
+    return nturn, nwinner, choice
 
 
 @dataclass(frozen=True)
@@ -1406,6 +1614,101 @@ def play(
             if setup is None:
                 break
 
+            # ----------------------------------------------------------------
+            # A. Connection phase (net only, runs once per new session)
+            # ----------------------------------------------------------------
+            if setup.net_mode != "off" and setup.net_session is None:
+                _show_net_connecting_overlay(setup)
+                try:
+                    from net import host_session, join_session
+                    if setup.net_mode == "host":
+                        session, fp = host_session(setup.net_port)
+                    else:
+                        raw = setup.net_host_addr.strip()
+                        if ":" in raw:
+                            host_part, _, port_s = raw.rpartition(":")
+                            port_num = int(port_s) if port_s.isdigit() else setup.net_port
+                        else:
+                            host_part, port_num = raw, setup.net_port
+                        session, fp = join_session(host_part, port_num)
+                except Exception as exc:
+                    _show_net_error(str(exc))
+                    continue  # back to setup menu
+                confirmed = _show_fingerprint_screen(fp, is_host=(setup.net_mode == "host"))
+                if not confirmed:
+                    _teardown_net_session(dc_replace(setup, net_session=session))
+                    try:
+                        session._sock.close()
+                    except Exception:
+                        pass
+                    continue
+                setup = dc_replace(setup, net_session=session)
+
+            # ----------------------------------------------------------------
+            # B. HELLO/WELCOME exchange
+            # ----------------------------------------------------------------
+            if setup.net_session is not None:
+                from net import Phase, PROTO_VERSION, validate_hello, HANDSHAKE_TIMEOUT_S
+                session = setup.net_session
+                if setup.net_mode == "host":
+                    hello_fields = {
+                        "version": PROTO_VERSION,
+                        "role_p1": setup.role_p1,
+                        "role_p2": setup.role_p2,
+                        "rare_draws": setup.rare_draws,
+                        "mover_advantage": setup.mover_advantage,
+                        "start_with": list(setup.start_with),
+                        "p1_depth": setup.p1_depth,
+                        "p2_depth": setup.p2_depth,
+                    }
+                    session.send("HELLO", fields=hello_fields)
+                    welcome = session.recv(timeout_s=HANDSHAKE_TIMEOUT_S)
+                    if welcome is None or welcome.get("type") != "WELCOME":
+                        _show_net_error("No WELCOME from client")
+                        _teardown_net_session(setup)
+                        try:
+                            session._sock.close()
+                        except Exception:
+                            pass
+                        setup = dc_replace(setup, net_session=None, net_mode="off")
+                        continue
+                    setup = dc_replace(setup, net_remote_seat=state.P2)
+                else:  # join
+                    hello = session.recv(timeout_s=HANDSHAKE_TIMEOUT_S)
+                    if hello is None or hello.get("type") != "HELLO":
+                        _show_net_error("No HELLO from host")
+                        _teardown_net_session(setup)
+                        try:
+                            session._sock.close()
+                        except Exception:
+                            pass
+                        setup = dc_replace(setup, net_session=None, net_mode="off")
+                        continue
+                    try:
+                        cfg = validate_hello(hello)
+                    except Exception as exc:
+                        _show_net_error(f"Invalid HELLO: {exc}")
+                        _teardown_net_session(setup)
+                        try:
+                            session._sock.close()
+                        except Exception:
+                            pass
+                        setup = dc_replace(setup, net_session=None, net_mode="off")
+                        continue
+                    setup = dc_replace(
+                        setup,
+                        role_p1=cfg["role_p1"],
+                        role_p2=cfg["role_p2"],
+                        rare_draws=cfg["rare_draws"],
+                        mover_advantage=cfg["mover_advantage"],
+                        start_with=cfg["start_with"],
+                        p1_depth=cfg.get("p1_depth"),
+                        p2_depth=cfg.get("p2_depth"),
+                        net_remote_seat=state.P1,
+                    )
+                    session.send("WELCOME", fields={})
+                session.advance_phase(Phase.PLAYING)
+
             prefix: list[str] = []
             for ch in setup.start_with:
                 if ch == "?":
@@ -1660,8 +1963,84 @@ def play(
                                     ff_box[0] = not ff_box[0]
                         continue
 
+                    # --------------------------------------------------------
+                    # C. Remote seat turn routing
+                    # --------------------------------------------------------
+                    elif (
+                        winner is None
+                        and setup is not None
+                        and setup.net_session is not None
+                        and turn == setup.net_remote_seat
+                    ):
+                        result = run_remote_turn(
+                            board,
+                            turn,
+                            winner,
+                            setup.net_session,
+                            setup,
+                            bots=bots,
+                            human=human,
+                            rare_draws=rare_draws,
+                            mover_advantage=mover_advantage,
+                            prefix_len=prefix_len,
+                            save_header=save_header,
+                            view_box=view_box,
+                            ff_box=ff_box,
+                            finish_zone=finish_zone,
+                        )
+                        if result is None:
+                            _teardown_net_session(setup)
+                            try:
+                                setup.net_session._sock.close()
+                            except Exception:
+                                pass
+                            break  # break inner loop → back to setup menu
+                        turn, winner, choice = result
+                        sync_full_tape()
+                        choice = 0
+                        if maybe_complete_puzzle():
+                            ended_at = time.monotonic()
+                            if winner is None:
+                                winner = state.DRAW
+                            continue
+                        if winner is not None:
+                            ended_at = time.monotonic()
+                        continue
+
                     redraw()
+
+                    # --------------------------------------------------------
+                    # D. Heartbeat sender during local human turn
+                    # --------------------------------------------------------
+                    _ping_stop = None
+                    _ping_thread = None
+                    if (
+                        setup is not None
+                        and setup.net_session is not None
+                        and turn != setup.net_remote_seat
+                        and winner is None
+                    ):
+                        from net import HEARTBEAT_INTERVAL_S
+                        _ping_stop = threading.Event()
+                        def _ping_loop(
+                            _stop=_ping_stop,
+                            _sess=setup.net_session,
+                        ):
+                            while not _stop.wait(HEARTBEAT_INTERVAL_S):
+                                try:
+                                    _sess.send("PING", fields={})
+                                except Exception:
+                                    break
+                        _ping_thread = threading.Thread(target=_ping_loop, daemon=True)
+                        _ping_thread.start()
+
                     key = read_key()
+
+                    if _ping_stop is not None:
+                        _ping_stop.set()
+                        if _ping_thread is not None:
+                            _ping_thread.join(timeout=1.0)
+
                     if key == "quit":
                         return
                     if key in ("c", "C"):
@@ -1716,6 +2095,16 @@ def play(
                             choice = 0
                         elif key in _PLAY_O_KEYS:
                             choice = 1
+
+                        # ----------------------------------------------------
+                        # E. Capture board hash BEFORE apply_move for net send
+                        # ----------------------------------------------------
+                        _net_stone = None
+                        _net_bh = None
+                        if setup is not None and setup.net_session is not None:
+                            _net_stone = state.SYMBOLS[choice]
+                            _net_bh = _board_hash(board)
+
                         turn, winner = state.apply_move(
                             board,
                             turn,
@@ -1734,10 +2123,35 @@ def play(
                         elif puzzle_over_length():
                             ended_at = time.monotonic()
                             winner = state.DRAW
+
+                        # Send MOVE after apply_move
+                        if _net_stone is not None and setup is not None and setup.net_session is not None:
+                            try:
+                                setup.net_session.send(
+                                    "MOVE",
+                                    fields={"stone": _net_stone, "board_hash": _net_bh},
+                                )
+                            except Exception as exc:
+                                _show_net_error(f"Connection lost: {exc}")
+                                _teardown_net_session(setup)
+                                try:
+                                    setup.net_session._sock.close()
+                                except Exception:
+                                    pass
+                                break
+
             finally:
                 state.MOVER_ADVANTAGE = prev_adv
                 state.RARE_DRAWS = prev_rare
                 state.IGNORED_PATTERNS.clear()
+                # F. Teardown net session on game end
+                if setup is not None and setup.net_session is not None:
+                    _teardown_net_session(setup)
+                    try:
+                        setup.net_session._sock.close()
+                    except Exception:
+                        pass
+                    setup = dc_replace(setup, net_session=None, net_mode="off")
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
         sys.stdout.write(SHOW + RESET + "\r\n")

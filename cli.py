@@ -316,6 +316,22 @@ def main() -> None:
         default="",
         help="seed / resume from a save string (partial fields OK)",
     )
+    net_group = parser.add_mutually_exclusive_group()
+    net_group.add_argument(
+        "--host",
+        metavar="PORT",
+        nargs="?",
+        const=6543,
+        type=int,
+        default=None,
+        help="listen on PORT (default 6543) for an opponent; display fingerprint",
+    )
+    net_group.add_argument(
+        "--connect",
+        metavar="HOST[:PORT]",
+        default=None,
+        help="connect to HOST[:PORT] (default port 6543) as the joining player",
+    )
     # ------------------------------------------------------------------
     # EASTER EGG — intentionally HIDDEN from --help (argparse.SUPPRESS).
     # `--kissy` swaps the default Dozens/golf theme for the red+pink
@@ -330,6 +346,14 @@ def main() -> None:
         help=argparse.SUPPRESS,  # NOT listed in CLI help — on purpose.
     )
     args = parser.parse_args()
+
+    if args.instant and (args.host is not None or args.connect is not None):
+        print("error: --instant cannot be combined with --host/--connect", file=sys.stderr)
+        sys.exit(1)
+
+    if args.host is not None and not (1 <= args.host <= 65535):
+        print(f"error: invalid port {args.host}", file=sys.stderr)
+        sys.exit(1)
 
     import theme
 
@@ -417,5 +441,11 @@ def main() -> None:
     if args.resume:
         initial = apply_parsed_to_setup(initial, parse_save(args.resume))
         initial.import_text = args.resume
+
+    from dataclasses import replace as _dc_replace
+    if args.host is not None:
+        initial = _dc_replace(initial, net_mode="host", net_port=args.host)
+    elif args.connect is not None:
+        initial = _dc_replace(initial, net_mode="join", net_host_addr=args.connect)
 
     play(initial_setup=initial, pause_ms=pause_ms)
