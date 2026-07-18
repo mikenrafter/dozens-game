@@ -1,4 +1,4 @@
-"""Secure netcode layer for Kissytape / Dozens.
+"""Secure netcode layer for Dozens.
 
 libsodium Box over TCP with:
 - Phase-gated message types

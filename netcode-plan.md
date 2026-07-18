@@ -1,8 +1,8 @@
-# Netcode Plan: Kissytape LAN/Tailnet Multiplayer
+# Netcode Plan: Dozens LAN/Tailnet Multiplayer
 
 ## Context
 
-Add secure 2-player LAN/Tailnet multiplayer to the Dozens/Kissytape TUI game. The game is turn-based and fully deterministic from initial config + move sequence. Only moves (X/O stone choice — free per turn, not parity-fixed) transit the wire. Deployment target is LAN or Tailscale (WireGuard-encrypted), but MITM cannot be ruled out. Primary threat: malicious payload causing RCE or DoS. Authentication: libsodium Box (Curve25519 ephemeral keypairs, fingerprint confirmed out-of-band).
+Add secure 2-player LAN/Tailnet multiplayer to the Dozens TUI game. The game is turn-based and fully deterministic from initial config + move sequence. Only moves (X/O stone choice — free per turn, not parity-fixed) transit the wire. Deployment target is LAN or Tailscale (WireGuard-encrypted), but MITM cannot be ruled out. Primary threat: malicious payload causing RCE or DoS. Authentication: libsodium Box (Curve25519 ephemeral keypairs, fingerprint confirmed out-of-band).
 
 Post-review fixes incorporated from Fable security audit:
 - HELLO uses minimal JSON schema (not `encode_save()`) to avoid regex/int-parsing attack surface
@@ -24,9 +24,9 @@ UX additions:
 **CREATE `pyproject.toml`** (root level — no root-level one exists yet):
 ```toml
 [tool.poetry]
-name = "kissytape"
+name = "dozens-game"
 version = "0.1.0"
-description = "Dozens / Kissytape TUI game"
+description = "Dozens — local 2-player TUI run game"
 authors = []
 packages = []
 

@@ -1,10 +1,10 @@
 [package]
-name = "kissytape_engine"
+name = "dozens_engine"
 version = "0.1.0"
 edition = "2021"
 
 [lib]
-name = "kissytape_engine"
+name = "dozens_engine"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]

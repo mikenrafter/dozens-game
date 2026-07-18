@@ -10,7 +10,7 @@ from typing import Callable, Literal
 import state
 
 try:
-    import kissytape_engine as _native
+    import dozens_engine as _native
 except ImportError:  # pragma: no cover - optional extension
     _native = None
 

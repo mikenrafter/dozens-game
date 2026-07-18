@@ -1,4 +1,4 @@
-"""Parity checks between Python search and kissytape_engine."""
+"""Parity checks between Python search and dozens_engine."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import state
 from tests._helpers import StateCleanupMixin
 
 try:
-    import kissytape_engine as _native
+    import dozens_engine as _native
 except ImportError:  # pragma: no cover
     _native = None
 
@@ -23,7 +23,7 @@ def _engine_goals_for_roles(role_p1: str, role_p2: str):
     )
 
 
-@unittest.skipIf(_native is None, "kissytape_engine not built")
+@unittest.skipIf(_native is None, "dozens_engine not built")
 class EngineChooseParityTests(StateCleanupMixin, unittest.TestCase):
     def setUp(self) -> None:
         state.set_seat_roles(*state.VARIANTS[1])
@@ -67,7 +67,7 @@ class EngineChooseParityTests(StateCleanupMixin, unittest.TestCase):
             self._assert_choose("XOXOX", state.P2, depth)
 
 
-@unittest.skipIf(_native is None, "kissytape_engine not built")
+@unittest.skipIf(_native is None, "dozens_engine not built")
 class EngineCountParityTests(StateCleanupMixin, unittest.TestCase):
     def setUp(self) -> None:
         state.set_seat_roles(*state.VARIANTS[1])

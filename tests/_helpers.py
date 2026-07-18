@@ -1,4 +1,4 @@
-"""Shared unittest helpers for kissytape tests."""
+"""Shared unittest helpers for Dozens tests."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-//! Kissytape search hot path — `nix develop -c maturin develop --release` (from engine/).
+//! Dozens search hot path — `nix develop -c maturin develop --release` (from engine/).
 
 mod count;
 mod search;
@@ -212,7 +212,7 @@ fn count_solutions_py(
 }
 
 #[pymodule]
-fn kissytape_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn dozens_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(choose, m)?)?;
     m.add_function(wrap_pyfunction!(best_move, m)?)?;
     m.add_function(wrap_pyfunction!(count_solutions_py, m)?)?;

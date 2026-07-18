@@ -1,4 +1,4 @@
-# Port to Rust — Kissytape
+# Port to Rust — Dozens
 
 Plan drafted by Claude Sonnet 4.6, reviewed by Claude Fable 5 for architecture adjustments and security notes. 2026-07-18.
 
@@ -9,7 +9,7 @@ Plan drafted by Claude Sonnet 4.6, reviewed by Claude Fable 5 for architecture a
 ### Architecture
 
 ```
-kissytape/
+dozens-game/
 ├── Cargo.toml
 ├── src/
 │   ├── main.rs

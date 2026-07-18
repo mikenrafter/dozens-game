@@ -1,7 +1,7 @@
 [tool.poetry]
-name = "kissytape"
+name = "dozens-game"
 version = "0.1.0"
-description = "Dozens / Kissytape TUI game"
+description = "Dozens — local 2-player TUI run game"
 authors = []
 packages = []
 

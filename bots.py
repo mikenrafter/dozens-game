@@ -9,7 +9,7 @@ import state
 from win import player_wins, run_counts, winning_patterns
 
 try:
-    import kissytape_engine as _native
+    import dozens_engine as _native
 except ImportError:  # pragma: no cover - optional extension
     _native = None
 

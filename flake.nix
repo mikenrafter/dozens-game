@@ -1,5 +1,5 @@
 {
-  description = "Kissytape — local 2-player TUI run game";
+  description = "Dozens — local 2-player TUI run game";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
