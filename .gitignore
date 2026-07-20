@@ -11,3 +11,4 @@ search/*.log
 engine/target/
 *.so
 *.pyd
+result

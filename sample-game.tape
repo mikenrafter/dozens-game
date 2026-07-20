@@ -1,6 +1,7 @@
 Output sample-game.gif
 Require dozens
 
+Set Framerate 12
 Set LoopOffset 30%
 Set FontSize 22
 Set Width 1250
@@ -13,9 +14,10 @@ Set MarginFill "#141414"
 Hide
 Type "dozens"
 Enter
+Sleep 3s
 Show
 
-Sleep 1.5s
+Sleep 1s
 Down
 Sleep 1s
 Up 4
@@ -57,8 +59,11 @@ Sleep 1s
 Right
 Sleep 1.5s
 Left 4
-Type "q"
 Sleep 3s
+Enter
+Sleep 1s
+
 Hide
+Type "q"
 Ctrl+D
 

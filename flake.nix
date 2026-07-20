@@ -75,8 +75,8 @@
       searchPuzzles = mkSearchTool "search-puzzles" "probe_day.py";
       searchBalance = mkSearchTool "search-balance" "balance_cascade.py";
 
-      # Dev-only: record every *.tape with VHS, then alpha-mask GIFs to match
-      # tape chrome (Margin 5 + BorderRadius 10 → transparent outside).
+      # Dev-only: record every *.tape with VHS, then mark the margin colour
+      # transparent so the GIFs blend with any page background.
       recordTapes = pkgs.writeShellApplication {
         name = "record-tapes";
         runtimeInputs = [
@@ -111,27 +111,66 @@
             exit 1
           fi
 
-          # Match Set Margin / Set BorderRadius in the tapes.
-          margin=5
-          radius=10
-
           for tape in "''${tapes[@]}"; do
             echo "record-tapes: vhs $tape" >&2
             vhs "$tape"
           done
 
-          # Transparent outside a rounded rect inset by $margin with corner
-          # radius $radius (same chrome VHS draws via Margin + BorderRadius).
+
+          # Are transparent & rounded corners for the vhs gifs worth it? No... Do we have them anyway in slop form? Yes.
+
+
+          # Make the VHS margin transparent without re-encoding frame data.
+          # Finds the margin palette entry via pixel (0,0), swaps it to #123456,
+          # then sets transparent=that index on frame 0 only, leaving delta
+          # frames' own transparent=255 (#00FF00 VHS skip colour) intact.
           mask_gif() {
             local gif="$1"
-            local tmp fc
+            local tmp py
             tmp="$(mktemp --suffix=.gif)"
-            fc="$(mktemp --suffix=.fc)"
-            cat >"$fc" <<EOF
-[0:v]format=yuva444p,geq=lum='p(X,Y)':a='if(lt(X\,$margin)+gt(X\,W-1-$margin)+lt(Y\,$margin)+gt(Y\,H-1-$margin)\,0\,if(gt(abs((W-2*$margin)/2-(X-$margin))\,(W-2*$margin)/2-$radius)*gt(abs((H-2*$margin)/2-(Y-$margin))\,(H-2*$margin)/2-$radius)\,if(lte(hypot($radius-((W-2*$margin)/2-abs((W-2*$margin)/2-(X-$margin)))\,$radius-((H-2*$margin)/2-abs((H-2*$margin)/2-(Y-$margin))))\,$radius)\,255\,0)\,255))',split[s0][s1];[s0]palettegen=reserve_transparent=1[p];[s1][p]paletteuse=alpha_threshold=128
-EOF
-            ffmpeg -y -i "$gif" -/filter_complex "$fc" "$tmp"
-            rm -f "$fc"
+            py="$(mktemp --suffix=.py)"
+            cat > "$py" << PYEOF
+import sys, subprocess
+src, dst = sys.argv[1], sys.argv[2]
+with open(src, "rb") as f:
+    data = bytearray(f.read())
+corner = subprocess.check_output(
+    ["ffmpeg", "-y", "-i", src, "-vframes", "1",
+     "-filter_complex", "crop=1:1:0:0,format=rgb24",
+     "-f", "rawvideo", "-"],
+    stderr=subprocess.DEVNULL)[:3]
+r, g, b = corner
+packed = data[10]
+has_gct = bool(packed >> 7)
+n = 2 ** ((packed & 7) + 1)
+idx = next((i for i in range(n) if data[13+i*3:13+i*3+3] == bytes([r, g, b])), None)
+if idx is None:
+    raise RuntimeError(f"Corner #{r:02X}{g:02X}{b:02X} not found in palette")
+data[13+idx*3:13+idx*3+3] = b"\x12\x34\x56"
+pos = 13 + (n * 3 if has_gct else 0)
+while pos < len(data):
+    bl = data[pos]
+    if bl == 0x21:
+        if data[pos+1] == 0xF9:
+            data[pos+3] |= 0x01
+            data[pos+6] = idx
+            break
+        pos += 2
+        while True:
+            sz = data[pos]; pos += 1
+            if sz == 0: break
+            pos += sz
+    elif bl == 0x2C:
+        gce = bytearray([0x21, 0xF9, 0x04, 0x01, 0x04, 0x00, idx, 0x00])
+        data[pos:pos] = gce
+        break
+    else:
+        break
+with open(dst, "wb") as f:
+    f.write(data)
+PYEOF
+            python3 "$py" "$gif" "$tmp"
+            rm -f "$py"
             mv -f "$tmp" "$gif"
           }
 
@@ -145,7 +184,7 @@ EOF
               echo "record-tapes: expected GIF missing after vhs: $gif" >&2
               exit 1
             fi
-            echo "record-tapes: mask $gif (margin=''${margin}px radius=''${radius}px)" >&2
+            echo "record-tapes: mask $gif" >&2
             mask_gif "$gif"
           done
         '';
