@@ -10,6 +10,7 @@ from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
+import paths
 from parallel_games import run_game
 
 MAX_MOVES = 128
@@ -183,7 +184,8 @@ def main() -> None:
 
     elapsed = time.perf_counter() - t0
 
-    out_csv = "balance_deep_3_6.csv"
+    paths.ensure_runtime_dirs()
+    out_csv = paths.balance_deep_csv()
     fieldnames = [
         "role_a",
         "role_b",
@@ -244,8 +246,8 @@ def main() -> None:
     else:
         lines.append("NO PAIR MET TARGETS.")
 
-    summary_path = "balance_deep_3_6_summary.txt"
-    open(summary_path, "w").write("\n".join(lines) + "\n")
+    summary_path = paths.balance_deep_summary()
+    summary_path.write_text("\n".join(lines) + "\n")
 
     # Short ranked table to stdout
     print("\n" + "=" * 72, flush=True)

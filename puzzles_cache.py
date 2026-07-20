@@ -1,7 +1,10 @@
 """Durable puzzle progress cache with crash-safe atomic writes.
 
-Solved flags are keyed by catalog index into ``probe_day_explore.csv``.
+Solved flags are keyed by catalog index into ``output/puzzles.csv``.
 Daily offerings are selected by seeded index picks (see ``puzzle_pool``).
+
+Progress is stored under XDG data home:
+``~/.local/share/dozens-game/puzzles.json`` (or ``$XDG_DATA_HOME/...``).
 """
 
 from __future__ import annotations
@@ -12,16 +15,16 @@ import os
 from pathlib import Path
 from typing import Callable
 
+import paths
 import puzzle
 import puzzle_pool
 
-_DEFAULT_DIR = Path(__file__).resolve().parent
-CACHE_NAME = "puzzles-cache.json"
-STAGING_NAME = "puzzles-cache.new.json"
+CACHE_NAME = "puzzles.json"
+STAGING_NAME = "puzzles.new.json"
 
 
 def cache_paths(cache_path: Path | None = None) -> tuple[Path, Path]:
-    final = cache_path if cache_path is not None else _DEFAULT_DIR / CACHE_NAME
+    final = cache_path if cache_path is not None else paths.puzzles_progress_path()
     staging = final.with_name(STAGING_NAME)
     return final, staging
 
@@ -41,6 +44,7 @@ def load_cache(*, cache_path: Path | None = None) -> dict:
 
     Legacy shape (date → list of puzzle dicts) is accepted and migrated on write.
     """
+    paths.ensure_runtime_dirs()
     recover_staging(cache_path=cache_path)
     final, _ = cache_paths(cache_path)
     if not final.is_file():
@@ -93,6 +97,7 @@ def _normalize_store(data: dict) -> dict:
 
 def write_cache(data: dict, *, cache_path: Path | None = None) -> None:
     """Atomically write the full cache via staging file + os.replace."""
+    paths.ensure_runtime_dirs()
     final, staging = cache_paths(cache_path)
     normalized = _normalize_store(data)
     payload = json.dumps(normalized, indent=2, sort_keys=True) + "\n"

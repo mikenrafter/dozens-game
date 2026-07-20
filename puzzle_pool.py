@@ -1,24 +1,50 @@
-"""Catalog of mined puzzles (probe_day_explore.csv) and seeded daily picks."""
+"""Catalog of mined puzzles (``output/puzzles.csv``) and seeded daily picks."""
 
 from __future__ import annotations
 
 import csv
 import datetime as dt
+import os
 import random
 from pathlib import Path
 
+import paths
 import puzzle
 import state
 
-_DEFAULT_LIST = Path(__file__).resolve().parent / "probe_day_explore.csv"
 DAILY_COUNT = 5
 # Slots 1–5: hard, hard, medium, easy|medium (seeded), easy.
 GOAL_LABELS = {"win": "win", "lose": "lose", "draw": "survive"}
 
+# Demo / VHS overrides: pin calendar day and/or exact daily catalog indices.
+ENV_DEMO_DATE = "DEMO_DATE"
+ENV_DEMO_DAILY_PUZZLES = "DEMO_DAILY_PUZZLES"
+
+
+def demo_date() -> dt.date | None:
+    """Parse ``$DEMO_DATE`` (``YYYY-MM-DD``), or ``None`` if unset."""
+    raw = os.environ.get(ENV_DEMO_DATE)
+    if raw is None or not raw.strip():
+        return None
+    return dt.date.fromisoformat(raw.strip())
+
+
+def today() -> dt.date:
+    """Calendar day for puzzle UI: ``$DEMO_DATE`` when set, else system today."""
+    pinned = demo_date()
+    return pinned if pinned is not None else dt.date.today()
+
+
+def demo_daily_puzzles() -> list[int] | None:
+    """Parse ``$DEMO_DAILY_PUZZLES`` (comma-separated catalog indices), or ``None``."""
+    raw = os.environ.get(ENV_DEMO_DAILY_PUZZLES)
+    if raw is None or not raw.strip():
+        return None
+    return [int(part.strip()) for part in raw.split(",") if part.strip()]
+
 
 def puzzle_list_path(path: Path | None = None) -> Path:
-    return Path(path) if path is not None else _DEFAULT_LIST
-
+    return Path(path) if path is not None else paths.puzzles_csv()
 
 def load_puzzle_list(*, path: Path | None = None) -> list[puzzle.PuzzleSpec]:
     """Load acceptable counted puzzles in stable CSV order (append-only safe)."""
@@ -138,9 +164,17 @@ def select_day_indices(
     solved: set[int] | frozenset[int] | None = None,
     skip_solved: bool = False,
 ) -> list[int]:
-    """Five catalog indices: hard, hard, medium, easy|medium, easy."""
+    """Five catalog indices: hard, hard, medium, easy|medium, easy.
+
+    When ``$DEMO_DAILY_PUZZLES`` is set and ``day`` matches ``today()`` (so a
+    pinned ``$DEMO_DATE`` selects that offering), return those catalog indices
+    instead of seeded picks — keeps VHS tapes stable as the catalog grows.
+    """
     if not catalog:
         return []
+    pinned = demo_daily_puzzles()
+    if pinned is not None and day == today():
+        return [i for i in pinned if 0 <= i < len(catalog)]
     solved_set = set(solved or ())
     by_tier: dict[str, list[int]] = {"hard": [], "medium": [], "easy": []}
     for p in catalog:

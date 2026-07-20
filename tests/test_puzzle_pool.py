@@ -1,11 +1,13 @@
-"""Seeded daily index picks and catalog loading from probe_day_explore.csv."""
+"""Seeded daily index picks and catalog loading from output/puzzles.csv."""
 
 from __future__ import annotations
 
 import datetime as dt
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import puzzle
 import puzzle_pool
@@ -163,6 +165,60 @@ class DailySlotTests(unittest.TestCase):
             [catalog[i].tier for i in second],
             puzzle_pool.daily_slot_tiers(day),
         )
+
+
+class DemoEnvTests(unittest.TestCase):
+    def test_today_uses_demo_date(self) -> None:
+        with mock.patch.dict(
+            os.environ, {puzzle_pool.ENV_DEMO_DATE: "2026-07-19"}, clear=False
+        ):
+            self.assertEqual(puzzle_pool.today(), dt.date(2026, 7, 19))
+            self.assertEqual(puzzle_pool.demo_date(), dt.date(2026, 7, 19))
+
+    def test_today_falls_back_without_demo_date(self) -> None:
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k != puzzle_pool.ENV_DEMO_DATE
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertIsNone(puzzle_pool.demo_date())
+            self.assertEqual(puzzle_pool.today(), dt.date.today())
+
+    def test_demo_daily_puzzles_pins_indices_for_demo_day(self) -> None:
+        catalog = _catalog_with_tiers()
+        pinned = [0, 1, 5, 10, 11]
+        day = dt.date(2026, 7, 19)
+        with mock.patch.dict(
+            os.environ,
+            {
+                puzzle_pool.ENV_DEMO_DATE: "2026-07-19",
+                puzzle_pool.ENV_DEMO_DAILY_PUZZLES: "0,1,5,10,11",
+            },
+            clear=False,
+        ):
+            self.assertEqual(puzzle_pool.demo_daily_puzzles(), pinned)
+            self.assertEqual(
+                puzzle_pool.select_day_indices(day, catalog), pinned
+            )
+            # Other days still use seeded selection.
+            other = puzzle_pool.select_day_indices(dt.date(2026, 7, 18), catalog)
+            self.assertNotEqual(other, pinned)
+
+    def test_demo_daily_puzzles_drops_out_of_range(self) -> None:
+        catalog = _catalog_with_tiers()
+        with mock.patch.dict(
+            os.environ,
+            {
+                puzzle_pool.ENV_DEMO_DATE: "2026-07-19",
+                puzzle_pool.ENV_DEMO_DAILY_PUZZLES: "0,9999,1",
+            },
+            clear=False,
+        ):
+            self.assertEqual(
+                puzzle_pool.select_day_indices(dt.date(2026, 7, 19), catalog),
+                [0, 1],
+            )
 
 
 class CatalogLoadTests(unittest.TestCase):

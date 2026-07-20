@@ -28,6 +28,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
 from parallel_games import run_game
+import paths
 import state
 
 MAX_MOVES = 128
@@ -493,7 +494,8 @@ def main() -> None:
 
     elapsed = time.perf_counter() - t_all
 
-    out_csv = "balance_cascade.csv"
+    paths.ensure_runtime_dirs()
+    out_csv = paths.balance_cascade_csv()
     fieldnames = [
         "stage",
         "depth_lo",
@@ -593,7 +595,7 @@ def main() -> None:
             f"draw={b.draw_rate if b else float('nan'):.1%}"
         )
 
-    summary_path = "balance_cascade_summary.txt"
+    summary_path = paths.balance_cascade_summary()
     text = "\n".join(summary_lines) + "\n"
     open(summary_path, "w").write(text)
     print("\n" + text, flush=True)

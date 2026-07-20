@@ -1,13 +1,11 @@
-result
 .direnv
 __pycache__/
 *.pyc
 .venv/
 puzzles-cache.json
 puzzles-cache.new.json
-probe_*.csv
-!probe_day_explore.csv
-probe_*.log
+*.log
+search/*.log
 *.bak
 .niri-workspace.yaml
 engine/target/

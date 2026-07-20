@@ -1,4 +1,4 @@
-"""Atomic puzzles-cache.json load/save/recovery (catalog-index based)."""
+"""Atomic puzzles.json load/save/recovery (catalog-index based)."""
 
 from __future__ import annotations
 
@@ -63,8 +63,8 @@ class AtomicCacheTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
-        self.cache = self.root / "puzzles-cache.json"
-        self.staging = self.root / "puzzles-cache.new.json"
+        self.cache = self.root / "puzzles.json"
+        self.staging = self.root / "puzzles.new.json"
 
     def tearDown(self) -> None:
         self._tmp.cleanup()

@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 import puzzle
+import puzzle_pool
 import state
 import theme
 import ui
@@ -234,7 +235,7 @@ class GameSetup:
 
     def __post_init__(self) -> None:
         if self.puzzle_day is None:
-            self.puzzle_day = dt.date.today()
+            self.puzzle_day = puzzle_pool.today()
         if not self.role_p1 or not self.role_p2:
             a, b = state.VARIANTS.get(self.variant, state.DEFAULT_ORDER)
             self.role_p1, self.role_p2 = a, b
@@ -358,7 +359,7 @@ def _should_ignore_paste(puzzle_mode: bool) -> bool:
 
 
 def _puzzle_day_window(today: dt.date | None = None) -> list[dt.date]:
-    base = today if today is not None else dt.date.today()
+    base = today if today is not None else puzzle_pool.today()
     return [base - dt.timedelta(days=i) for i in range(10)]
 
 
@@ -926,7 +927,7 @@ def _prompt_game_setup(initial: GameSetup | None = None) -> GameSetup | None:
         nonlocal catalog, solved, daily_window
         catalog = puzzle_pool.load_puzzle_list()
         solved = puzzles_cache.solved_indices()
-        today = dt.date.today()
+        today = puzzle_pool.today()
         daily_window = puzzle_pool.daily_indices_in_window(
             today,
             catalog,

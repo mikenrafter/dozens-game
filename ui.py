@@ -142,16 +142,17 @@ def _teardown_net_session(setup: "GameSetup", recv_thread=None) -> None:  # type
 
 
 def _attention_burst(seat: int, redraw_fn) -> None:
-    """One-shot 600ms attention animation after 4s of opponent silence."""
+    """BEL + border flash on ``seat`` (``redraw_fn(flash: bool)`` hides that panel border)."""
     sys.stdout.write("\a")
     sys.stdout.flush()
     for border_hidden in (True, False, True, False):
-        if border_hidden:
-            sys.stdout.write(DIM)
-            sys.stdout.flush()
-        else:
-            redraw_fn()
+        redraw_fn(border_hidden)
         time.sleep(0.15)
+
+
+def _alert_local_turn(seat: int, redraw_fn) -> None:
+    """BEL + border flash on the seat that should play now."""
+    _attention_burst(seat, redraw_fn)
 
 
 def run_remote_turn(
@@ -170,21 +171,30 @@ def run_remote_turn(
     ff_box: list[bool],
     finish_zone: "FinishZone | None" = None,
 ) -> tuple[int, int | None, int] | None:
-    """Wait for the remote player's move. Returns (turn, winner, choice) or None."""
-    from net import ProtocolError, ATTENTION_TIMEOUT_S  # lazy
+    """Wait for the remote player's move. Returns (turn, winner, choice) or None.
+
+    Online think UX (not bots — see ``run_bot_turn``): continuous ``.``/``..``/``...``
+    while waiting, random ``[*]`` flips every 300–3000ms, then a short reveal
+    (200ms if already on the right stone, else 100ms decoy + 100ms real).
+
+    Attention: if the remote seat took ``ATTENTION_TIMEOUT_S`` or longer to send
+    MOVE (clocked from wait start; PINGs ignored), BEL + border-flash the local
+    seat when that MOVE arrives — not mid-wait.
+    """
+    from net import ATTENTION_TIMEOUT_S  # lazy
 
     board_s = "".join(board)
 
-    def show_thinking(dots: str, choice: int) -> None:
+    def show_thinking(dots: str, stone_choice: int, *, flash: bool = False) -> None:
         sys.stdout.write(
             render(
                 board_s,
                 turn,
-                choice,
+                stone_choice,
                 winner,
                 bots,
                 human,
-                active_bot=None,
+                active_bot=turn,
                 bot_dots=dots,
                 view_index=view_box[0],
                 prefix_len=prefix_len,
@@ -192,15 +202,22 @@ def run_remote_turn(
                 bot_vbot=False,
                 fast_forward=ff_box[0],
                 finish_zone=finish_zone,
+                net_border_flash=flash,
+                net_border_flash_seat=turn if flash else None,
             )
         )
         sys.stdout.flush()
 
-    show_thinking(".", 0)
+    toggle_choice = random.choice((0, 1))
+    toggle_deadline = time.monotonic() + random.uniform(0.3, 3.0)
+    dot_n = 1
+    dot_deadline = time.monotonic() + 0.4
+    show_thinking("." * dot_n, toggle_choice)
 
     move_result: list[dict] = []
     recv_error: list[BaseException] = []
-    last_msg_mono: list[float] = [time.monotonic()]
+    # Slow-move clock: wait start → MOVE arrival (PINGs must not reset it).
+    wait_started = time.monotonic()
 
     def recv_loop() -> None:
         while True:
@@ -211,7 +228,6 @@ def run_remote_turn(
                 break
             if msg is None:
                 break
-            last_msg_mono[0] = time.monotonic()
             if msg.get("type") == "PING":
                 continue
             if msg.get("type") == "MOVE":
@@ -223,32 +239,32 @@ def run_remote_turn(
     recv_thread = threading.Thread(target=recv_loop, daemon=True)
     recv_thread.start()
 
-    dot_n = 1
-    dot_deadline = time.monotonic() + 0.4
-    attention_fired = False
-
     while recv_thread.is_alive():
         key = poll_key(0.05)
         if key == "quit":
             recv_thread.join(timeout=2.0)
             return None
+        view_changed = False
         if key == "left":
             view_box[0] = max(0, view_box[0] - 1)
+            view_changed = True
         elif key == "right":
             view_box[0] = min(max_view_index(board_s), view_box[0] + 1)
+            view_changed = True
 
         now = time.monotonic()
 
-        # Attention burst after ATTENTION_TIMEOUT_S of silence
-        if not attention_fired and (now - last_msg_mono[0]) >= ATTENTION_TIMEOUT_S:
-            attention_fired = True
-            _attention_burst(turn, lambda: show_thinking("." * dot_n, 0))
-
-        # Dot animation
+        redraw = view_changed
+        if now >= toggle_deadline:
+            toggle_choice = 1 - toggle_choice
+            toggle_deadline = now + random.uniform(0.3, 3.0)
+            redraw = True
         if now >= dot_deadline:
-            show_thinking("." * dot_n, 0)
             dot_n = 1 if dot_n >= 3 else dot_n + 1
             dot_deadline = now + 0.4
+            redraw = True
+        if redraw:
+            show_thinking("." * dot_n, toggle_choice)
 
     recv_thread.join(timeout=2.0)
 
@@ -260,6 +276,7 @@ def run_remote_turn(
         _show_net_error("Connection lost (no MOVE received)")
         return None
 
+    slow_opponent = (time.monotonic() - wait_started) >= ATTENTION_TIMEOUT_S
     msg = move_result[0]
 
     # Desync check
@@ -274,6 +291,18 @@ def run_remote_turn(
         _show_net_error(f"Invalid stone in MOVE: {msg.get('stone')!r}")
         return None
 
+    displayed_choice = toggle_choice
+    if displayed_choice == choice:
+        if sleep_poll(0.2, frozenset({"quit"})) == "quit":
+            return None
+    else:
+        show_thinking("", 1 - choice)
+        if sleep_poll(0.1, frozenset({"quit"})) == "quit":
+            return None
+        show_thinking("", choice)
+        if sleep_poll(0.1, frozenset({"quit"})) == "quit":
+            return None
+
     nturn, nwinner = _state.apply_move(
         board,
         turn,
@@ -281,6 +310,34 @@ def run_remote_turn(
         rare_draws=rare_draws,
         mover_advantage=mover_advantage,
     )
+
+    # Slow opponent finally moved — wake the local player for their turn.
+    if slow_opponent and nwinner is None:
+        board_s = "".join(board)
+
+        def show_local_turn(flash: bool) -> None:
+            sys.stdout.write(
+                render(
+                    board_s,
+                    nturn,
+                    0,
+                    nwinner,
+                    bots,
+                    human,
+                    view_index=view_box[0],
+                    prefix_len=prefix_len,
+                    save_header=save_header,
+                    bot_vbot=False,
+                    fast_forward=ff_box[0],
+                    finish_zone=finish_zone,
+                    net_border_flash=flash,
+                    net_border_flash_seat=nturn if flash else None,
+                )
+            )
+            sys.stdout.flush()
+
+        _alert_local_turn(nturn, show_local_turn)
+
     return nturn, nwinner, choice
 
 
@@ -1338,10 +1395,14 @@ def _box_row_inner(line: str, width: int, player: int) -> str:
     return line
 
 
-def box_lines(lines: list[str], player: int) -> list[str]:
+def box_lines(lines: list[str], player: int, *, hide_border: bool = False) -> list[str]:
     width = max((visible_width(line) for line in lines), default=0)
     rule = "─" * (width + 2)
-    edge = _box_edge_style(player)
+    # hide_border: outline matches terminal so the box rim vanishes (attention flash).
+    if hide_border:
+        edge = _rgb_bg(*TERMINAL_BASELINE_RGB) + _rgb_fg(*TERMINAL_BASELINE_RGB)
+    else:
+        edge = _box_edge_style(player)
     inner = _box_style(player)
     top = edge + "┌" + rule + "┐" + RESET
     body = [
@@ -1379,6 +1440,8 @@ def render(
     reviewing: bool = False,
     finish_zone: FinishZone | None = None,
     puzzle_ctx: PuzzleStatusCtx | None = None,
+    net_border_flash: bool = False,
+    net_border_flash_seat: int | None = None,
 ) -> str:
     thinking = bool(bot_dots)
     lines: list[str] = []
@@ -1403,7 +1466,6 @@ def render(
             winner is None
             and not reviewing
             and turn == player
-            and turn not in bots
         )
         active_view = view_index
         row_specs = ((3, state.SYMBOLS[0], 0), (4, state.SYMBOLS[1], 1))
@@ -1447,7 +1509,13 @@ def render(
                 highlighted=highlighted,
             )
         )
-        lines.extend(box_lines(section_lines, player))
+        lines.extend(
+            box_lines(
+                section_lines,
+                player,
+                hide_border=net_border_flash and player == net_border_flash_seat,
+            )
+        )
 
     lines.append("")
     lines.extend(
@@ -1486,13 +1554,26 @@ def run_bot_turn(
     ff_box: list[bool] | None = None,
     finish_zone: FinishZone | None = None,
 ) -> tuple[int, int | None, int] | None:
-    """Apply one bot move (optionally animated). None if the user quit."""
+    """Apply one bot move (optionally animated). None if the user quit.
+
+    Bot think UX (distinct from online ``run_remote_turn``):
+    After compute, dots and decoy→real start together:
+      t=0.0s  ``.`` + decoy ``[*]``
+      t≈0.2–0.4s  real ``[*]`` (often before ``..`` — expected)
+      t=0.4s  ``..``
+      t=0.8s  ``...``
+      t=1.1s  apply move (300ms after last dot)
+    Online instead cycles dots indefinitely and flips ``[*]`` every 300–3000ms.
+    """
     depth = bots[turn]
     board_s = "".join(board)
     if view_box is None:
         view_box = [view_index]
     if ff_box is None:
         ff_box = [fast_forward]
+
+    _BOT_DOT_S = 0.4
+    _BOT_POST_DOT_S = 0.3
 
     def show_thinking(dots: str, choice: int) -> None:
         sys.stdout.write(
@@ -1515,8 +1596,24 @@ def run_bot_turn(
         )
         sys.stdout.flush()
 
+    def handle_think_key(key: str | None) -> bool:
+        """Apply a think-phase key. Returns True if the user quit."""
+        if key == "quit":
+            return True
+        if key == "left":
+            view_box[0] = max(0, view_box[0] - 1)
+        elif key == "right":
+            view_box[0] = min(max_view_index(board_s), view_box[0] + 1)
+        elif bot_vbot and key in _CONFIRM_KEYS:
+            ff_box[0] = not ff_box[0]
+        elif key in ("c", "C"):
+            copy_to_clipboard(save_header)
+        return False
+
+    # Interim display while compute runs (no decoy yet — real choice unknown).
+    think_choice = 0
     if animate:
-        show_thinking(".", 0)
+        show_thinking(".", think_choice)
 
     choice_result: list[int] = []
     error: list[BaseException] = []
@@ -1529,45 +1626,63 @@ def run_bot_turn(
 
     thread = threading.Thread(target=compute, daemon=True)
     thread.start()
-    dot_n = 1
     while thread.is_alive():
         key = poll_key(0.05)
-        if key == "quit":
+        if handle_think_key(key):
             return None
-        if key == "left":
-            view_box[0] = max(0, view_box[0] - 1)
-        elif key == "right":
-            view_box[0] = min(max_view_index(board_s), view_box[0] + 1)
-        elif bot_vbot and key in _CONFIRM_KEYS:
-            ff_box[0] = not ff_box[0]
-        elif key in ("c", "C"):
-            copy_to_clipboard(save_header)
-        if animate:
-            show_thinking("." * dot_n, 0)
-            dot_n = 1 if dot_n >= 3 else dot_n + 1
+        if animate and key in ("left", "right"):
+            show_thinking(".", think_choice)
 
     if error:
         raise error[0]
     real = choice_result[0]
 
     if animate and not ff_box[0]:
+        # Parallel timelines from the same t0: dots .→..→... and decoy→real.
         fake = 1 - real
-        for n, shown in ((1, fake), (2, real), (3, real)):
-            show_thinking("." * n, shown)
-            hit = sleep_poll(
-                random.uniform(0.2, 0.6),
-                frozenset({"quit", "enter", "space", "left", "right"}),
-            )
-            if hit == "quit":
+        t0 = time.monotonic()
+        reveal_at = t0 + random.uniform(0.2, 0.4)
+        dot2_at = t0 + _BOT_DOT_S
+        dot3_at = t0 + 2 * _BOT_DOT_S
+        play_at = t0 + 2 * _BOT_DOT_S + _BOT_POST_DOT_S
+        dot_n = 1
+        shown_choice = fake
+        revealed = False
+        show_thinking(".", fake)
+
+        while True:
+            now = time.monotonic()
+            if now >= play_at:
+                break
+            next_at = play_at
+            if not revealed:
+                next_at = min(next_at, reveal_at)
+            if dot_n < 2:
+                next_at = min(next_at, dot2_at)
+            elif dot_n < 3:
+                next_at = min(next_at, dot3_at)
+            key = poll_key(min(0.05, max(0.0, next_at - now)))
+            if handle_think_key(key):
                 return None
-            if hit == "left":
-                view_box[0] = max(0, view_box[0] - 1)
-            elif hit == "right":
-                view_box[0] = min(max_view_index(board_s), view_box[0] + 1)
-            elif bot_vbot and hit in _CONFIRM_KEYS:
-                ff_box[0] = not ff_box[0]
+            now = time.monotonic()
+            redraw = key in ("left", "right")
+            if not revealed and now >= reveal_at:
+                shown_choice = real
+                revealed = True
+                redraw = True
+            if dot_n < 2 and now >= dot2_at:
+                dot_n = 2
+                redraw = True
+            if dot_n < 3 and now >= dot3_at:
+                dot_n = 3
+                redraw = True
+            if redraw:
+                show_thinking("." * dot_n, shown_choice)
+        if not revealed:
+            shown_choice = real
+        show_thinking("." * 3, shown_choice)
     elif animate and ff_box[0]:
-        show_thinking("...", real)
+        show_thinking("", real)
 
     nturn, nwinner = state.apply_move(
         board,

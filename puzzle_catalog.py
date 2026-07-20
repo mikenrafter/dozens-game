@@ -7,7 +7,9 @@ import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-_DEFAULT = Path(__file__).resolve().parent / "puzzle.state.catalog.csv"
+import paths
+
+_DEFAULT = paths.puzzle_path_catalog()
 
 _FIELDS = (
     "role_p1",

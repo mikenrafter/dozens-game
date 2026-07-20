@@ -11,10 +11,11 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable, Iterable
 
+import paths
 import puzzle
 import state
 
-_DEFAULT_CSV = Path(__file__).resolve().parent / "puzzle.exploration.cache.csv"
+_DEFAULT_CSV = paths.puzzle_exploration_cache()
 BATCH_SIZE = 10
 MC_LINES = 6
 CPU_TARGET_INITIAL = 80.0

@@ -5,6 +5,8 @@ from __future__ import annotations
 import csv
 from pathlib import Path
 
+import paths
+
 # Seats in turn order: P1 moves first, P2 second.
 P1, P2 = 0, 1
 
@@ -31,7 +33,6 @@ ROLE_GOALS: dict[str, tuple[tuple[int, str, str], tuple[int, str, str]]] = {
 
 # Must match balance_cascade.py (ideal strong share / skew ranking).
 _CASCADE_PER_GAP = 0.07
-_CASCADE_CSV = Path(__file__).resolve().parent / "balance_cascade.csv"
 
 # Draw-resolution modes tested by the balance engines (and shown to players).
 DRAW_MODES: tuple[str, ...] = ("neither", "rare", "mover")
@@ -144,7 +145,7 @@ def _ingest_row(
 
 
 def _load_cascade_pair_stats(
-    path: Path = _CASCADE_CSV,
+    path: Path | None = None,
 ) -> tuple[
     dict[str, dict[tuple[str, str], dict[int, dict[str, int]]]],
     dict[str, dict[tuple[str, str], dict[int, dict[str, int]]]],
@@ -155,9 +156,10 @@ def _load_cascade_pair_stats(
     Rows without a `draw_mode` column (legacy CSV) count as ``neither``.
     """
     empty_modes = lambda: {m: {} for m in DRAW_MODES}
-    if not path.exists():
+    cascade_path = path if path is not None else paths.balance_cascade_csv()
+    if not cascade_path.exists():
         return empty_modes(), empty_modes(), frozenset()
-    with path.open(newline="") as f:
+    with cascade_path.open(newline="") as f:
         rows = list(csv.DictReader(f))
     if not rows:
         return empty_modes(), empty_modes(), frozenset()

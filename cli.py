@@ -51,7 +51,9 @@ Reading the TUI
   [x]/[o]          Which symbol that row would play.
   (win)/(won)/(tie) Would win now / already won / tied now or by that move.
   [*] / [ ]        Your X/O selection (active seat only); inactive rows are dim.
-  . / .. / ...     Bot thinking animation on the first row only.
+  . / .. / ...     Thinking dots on the first row (bots: .→..→... at 400ms,
+                   move 300ms after ..., decoy→real in parallel; online: cycles
+                   while waiting with random [*] flips).
   Census grids     Below the board: every winning pattern for that seat's
                    3-run and 4-run goals, with occurrence counts.
                    green = 1 away, yellow = 2, red = len-3 only at 3 away,
@@ -237,6 +239,10 @@ def resolve_p1_p2(
 
 
 def main() -> None:
+    import paths
+
+    paths.ensure_runtime_dirs()
+
     parser = DozensArgumentParser(
         description="Dozens — run-building TUI",
         formatter_class=argparse.RawDescriptionHelpFormatter,

@@ -32,7 +32,7 @@ HANDSHAKE_TIMEOUT_S = 30.0
 DEFAULT_PORT = 6543
 PROTO_VERSION = 1
 HEARTBEAT_INTERVAL_S = 2.0   # active player sends PING every 2s while thinking
-ATTENTION_TIMEOUT_S = 4.0    # waiting player flashes+beeps after 4s of silence
+ATTENTION_TIMEOUT_S = 4.0    # if MOVE takes ≥4s, flash+beep local seat when it arrives
 
 HELLO_FIELDS = frozenset({
     "version", "role_p1", "role_p2", "rare_draws",

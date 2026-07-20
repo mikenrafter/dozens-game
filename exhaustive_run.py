@@ -7,21 +7,22 @@ import csv
 import itertools
 import time
 from collections import Counter
-from pathlib import Path
 
+import paths
 import state
 from state import P1, P2, play_instant, set_seat_roles
 from win import is_contested
 
-ROOT = Path(__file__).resolve().parent
-CSV_PATH = ROOT / "exhaustive_results.csv"
-SUMMARY_PATH = ROOT / "exhaustive_results_summary.txt"
-PROGRESS_PATH = ROOT / "exhaustive_progress.txt"
 DEPTHS = list(range(2, 10))  # 2..9
 PROGRESS_EVERY = 100
 
 
 def main() -> None:
+    paths.ensure_runtime_dirs()
+    csv_path = paths.exhaustive_results_csv()
+    summary_path = paths.exhaustive_results_summary()
+    progress_path = paths.exhaustive_progress()
+
     # Sanity: contested filter must be active under default seat pair.
     set_seat_roles(*state.DEFAULT_ORDER)
     assert is_contested("XXO"), "contested filter inactive (XXO should be contested)"
@@ -41,7 +42,7 @@ def main() -> None:
     role_wins: Counter[str] = Counter()
     seat_wins: Counter[int] = Counter()  # 1=first, 2=second
 
-    with CSV_PATH.open("w", newline="", buffering=1) as f:
+    with csv_path.open("w", newline="", buffering=1) as f:
         w = csv.writer(f)
         w.writerow(
             [
@@ -84,7 +85,7 @@ def main() -> None:
                     f"last={first} vs {second} d={d1},{d2} len={len(seq)}"
                 )
                 print(msg, flush=True)
-                PROGRESS_PATH.write_text(msg + "\n")
+                progress_path.write_text(msg + "\n")
                 f.flush()
 
     elapsed = time.perf_counter() - t0
@@ -105,9 +106,9 @@ def main() -> None:
     lines.append("top3_roles_by_wins:")
     for role, n in top:
         lines.append(f"  {role}: {n}")
-    SUMMARY_PATH.write_text("\n".join(lines) + "\n")
-    print(f"wrote {CSV_PATH} ({total} rows + header)")
-    print(f"wrote {SUMMARY_PATH}")
+    summary_path.write_text("\n".join(lines) + "\n")
+    print(f"wrote {csv_path} ({total} rows + header)")
+    print(f"wrote {summary_path}")
     print(f"elapsed {elapsed:.1f}s  seat1={seat_wins[1]} seat2={seat_wins[2]}")
     print("top3:", top)
 

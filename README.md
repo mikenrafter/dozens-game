@@ -2,6 +2,12 @@
 
 A local two-player terminal game. Both players share one left-to-right tape of stones. On your turn you place either **X** or **O** — there is no “your color,” and there is no undo.
 
+![sample-game.gif](sample-game.gif)
+
+Puzzle Mode:
+
+![puzzle.gif](puzzle.gif)
+
 ## How to play
 
 Each seat has a **role**: a pair of goals such as `3(4O)-4(3X)`.

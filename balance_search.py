@@ -19,6 +19,7 @@ import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
+import paths
 import state
 from parallel_games import run_game
 
@@ -361,7 +362,8 @@ def main() -> None:
         suffix = "_mover"
     elif draw_modes == list(state.DRAW_MODES):
         suffix = "_all"
-    out_csv = f"balance_search{suffix}.csv"
+    paths.ensure_runtime_dirs()
+    out_csv = paths.balance_search_csv(suffix)
     with open(out_csv, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(
@@ -381,7 +383,7 @@ def main() -> None:
         for row in all_csv_rows:
             w.writerow(row)
 
-    summary_path = f"balance_search{suffix}_summary.txt"
+    summary_path = paths.balance_search_summary(suffix)
     lines = [
         f"games_played: {total_games}",
         f"elapsed_s: {elapsed:.2f}",
@@ -394,7 +396,7 @@ def main() -> None:
         "",
         *summary_blocks,
     ]
-    open(summary_path, "w").write("\n".join(lines) + "\n")
+    summary_path.write_text("\n".join(lines) + "\n")
     print("\n" + "\n".join(lines), flush=True)
     print(f"\nwrote {out_csv} and {summary_path}", flush=True)
 
