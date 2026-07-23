@@ -2,6 +2,8 @@
 
 A local two-player terminal game. Both players share one left-to-right tape of stones. On your turn you place either **X** or **O** — there is no “your color,” and there is no undo.
 
+The classic mode ruleset was made by [thedocruby](https://github.com/thedocruby); this TUI game takes that as inspiration, then explores the state space for balance and interesting variations.
+
 ![sample-game.gif](sample-game.gif)
 
 Puzzle Mode:
